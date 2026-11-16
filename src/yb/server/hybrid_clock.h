@@ -63,6 +63,7 @@ class HybridClock : public Clock {
   HybridTimeRange NowRange() override;
 
   // Updates the clock with a hybrid_time originating on another machine.
+  // Ignores kInvalid and kMax; subsequent timestamps exceed any accepted update.
   void Update(const HybridTime& to_update) override;
 
   void RegisterMetrics(const scoped_refptr<MetricEntity>& metric_entity) override;
@@ -107,7 +108,7 @@ class HybridClock : public Clock {
   State state_ = kNotInitialized;
 
   // The smallest hybrid time, as HybridTime::ToUint64, that this clock has not returned yet: every
-  // hybrid time it has returned or was given in Update() is below it. The physical microseconds and
+  // hybrid time it has returned or accepted in Update() is below it. The physical microseconds and
   // the logical counter that used to be two fields are the high and low bits of this one value
   // (HybridTime is microseconds * 4096 + logical, and the logical part carries into the
   // microseconds), so that reading it is a plain load. As a 16-byte atomic even a load was a locked

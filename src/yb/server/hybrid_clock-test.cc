@@ -101,6 +101,22 @@ TEST(MockHybridClockTest, TestMockedSystemClock) {
             HybridTime::FromMicrosecondsAndLogicalValue(time.time_point, 1).ToUint64());
 }
 
+// Update(kMax) is ignored: no representable timestamp can follow it.
+TEST(MockHybridClockTest, UpdateIgnoresMaxSentinel) {
+  MockClock mock_clock;
+  scoped_refptr<HybridClock> clock(new HybridClock(mock_clock.AsClock()));
+  ASSERT_OK(clock->Init());
+  mock_clock.Set({5000, 0});
+  const auto before = clock->Now();
+
+  clock->Update(HybridTime::kMax);
+  ASSERT_EQ(clock->Now().ToUint64(), before.ToUint64() + 1);
+
+  const auto future = before.AddMicroseconds(50);
+  clock->Update(future);
+  ASSERT_EQ(clock->Now().ToUint64(), future.ToUint64() + 1);
+}
+
 // The logical part carries into the microseconds, as it did when the two were separate fields.
 TEST(MockHybridClockTest, LogicalOverflowCarries) {
   MockClock mock_clock;

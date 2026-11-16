@@ -280,6 +280,11 @@ void HybridClock::Update(const HybridTime& to_update) {
   if (!to_update.is_valid()) {
     return;
   }
+  // No representable timestamp can follow kMax. Only a bug sends it, so make it visible.
+  if (PREDICT_FALSE(to_update == HybridTime::kMax)) {
+    YB_LOG_EVERY_N_SECS(WARNING, 10) << "Ignoring clock update to HybridTime::kMax";
+    return;
+  }
 
   // Every hybrid time returned from now on must be above to_update. Nothing is written when the
   // clock is there already, which is the usual case for a replica that follows a leader whose clock
