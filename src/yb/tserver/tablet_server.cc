@@ -1299,12 +1299,12 @@ void TabletServer::ApplyTServerListUpdate(const master::TServerListUpdatePB& upd
 }
 
 uint64_t TabletServer::tserver_list_version() const {
-  SharedLock l(lock_);
+  SharedLock l(live_tservers_mutex_);
   return tserver_list_version_;
 }
 
 std::vector<TabletServer::KnownTServer> TabletServer::GetKnownTServers() const {
-  SharedLock l(lock_);
+  SharedLock l(live_tservers_mutex_);
   std::vector<KnownTServer> result;
   result.reserve(known_tservers_.size());
   for (const auto& [_, known] : known_tservers_) {
