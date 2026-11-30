@@ -1326,7 +1326,13 @@ class TransactionParticipant::Impl
         auto now_ht = participant_context_.Now();
         auto min_running_wait_state =
             InitMinRunningHybridTimeWaitState(participant_context_.tablet_id());
-        ash::MinRunningHybridTimeTracker().Track(min_running_wait_state);
+        // Shared because TransactionStatusCallback must be copyable. The last copy of the callback
+        // untracks the entry if the callback is dropped without being called.
+        std::shared_ptr<ash::WaitStateRegistration> registration;
+        if (min_running_wait_state) {
+          registration = std::make_shared<ash::WaitStateRegistration>(
+              ash::MinRunningHybridTimeTracker().Track(min_running_wait_state));
+        }
         ADOPT_WAIT_STATE(min_running_wait_state);
         SET_WAIT_STATUS(TransactionStatusCache_DoGetCommitData);
         StatusRequest status_request = {
@@ -1338,11 +1344,13 @@ class TransactionParticipant::Impl
             .serial_no = 0,
             .reason = &kRequestReason,
             .flags = TransactionLoadFlags{},
-            .callback = [this, id = first_txn.id(), min_running_wait_state]
+            .callback = [this, id = first_txn.id(), registration]
                 (Result<TransactionStatusResult> result) {
               // Aborted status will result in cleanup of intents.
               VLOG_WITH_PREFIX(1) << "Min running status " << id << ": " << result;
-              ash::MinRunningHybridTimeTracker().Untrack(min_running_wait_state);
+              if (registration) {
+                registration->Reset();
+              }
             }
         };
         first_txn.RequestStatusAt(status_request, &lock);

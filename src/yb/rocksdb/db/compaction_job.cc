@@ -335,7 +335,8 @@ CompactionJob::CompactionJob(
          .rpc_request_id = job_id_});
     wait_state_->UpdateAuxInfo({.tablet_id = db_options_.tablet_id, .method = "Compaction"});
     SET_WAIT_STATUS_TO(wait_state_, OnCpu_Passive);
-    yb::ash::FlushAndCompactionWaitStatesTracker().Track(wait_state_);
+    wait_state_registration_ =
+        yb::ash::FlushAndCompactionWaitStatesTracker().Track(wait_state_);
   }
   assert(log_buffer_ != nullptr);
   const auto* cfd = compact_->compaction->column_family_data();
@@ -344,9 +345,6 @@ CompactionJob::CompactionJob(
 
 CompactionJob::~CompactionJob() {
   assert(compact_ == nullptr);
-  if (wait_state_) {
-    yb::ash::FlushAndCompactionWaitStatesTracker().Untrack(wait_state_);
-  }
 }
 
 void CompactionJob::ReportStartedCompaction(

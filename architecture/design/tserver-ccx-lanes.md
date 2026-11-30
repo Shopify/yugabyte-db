@@ -739,6 +739,16 @@ created, and the leader master determination uses the unlaned one. Shutdown and 
 registry. Tablet-side registries (a tablet's transaction participant and coordinator) belong to one
 tablet and stay as they are; the single-shard write path registers in none.
 
+**ASH wait-state trackers.** Each `ash::WaitStateTracker` has a shard per lane, allocated by its
+first lane-mode `Track`, plus fixed hashed shards for unlaned threads, lanes beyond that count and
+lanes off. The shared-memory Perform tracker, written twice per request by the session's exchange
+worker, thus takes only its lane's shard lock. An entry is untracked by whichever thread releases
+its registration; for the min-running check's status callback and for log shutdown that can be
+another lane's thread, which is rare and correct under the shard lock. The ASH RPC request ids of
+shared-memory requests, a separate id space from inbound call instance ids, come from per-thread
+blocks of 1024, so their shared counter is written once per block. See
+[Wait-state trackers](ysql-ash-collection.md#wait-state-trackers).
+
 **Metrics.** Server-level metrics updated per operation on the write path get per-lane cells
 (`EnableLaneCells`) in lane mode; a thread with a lane writes its lane's cell and readers combine
 cells and the shared value, so names, types, JSON and Prometheus output are what one unsharded

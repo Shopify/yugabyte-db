@@ -512,6 +512,7 @@ class Log::Appender {
   MonoTime time_started_;
 
   const yb::ash::WaitStateInfoPtr wait_state_;
+  yb::ash::WaitStateRegistration wait_state_registration_;
 };
 
 Log::Appender::Appender(Log* log, ThreadPool* append_thread_pool)
@@ -527,7 +528,7 @@ Log::Appender::Appender(Log* log, ThreadPool* append_thread_pool)
     wait_state_->set_query_id(std::to_underlying(yb::ash::FixedQueryId::kQueryIdForLogAppender));
     wait_state_->UpdateAuxInfo({.tablet_id = log_->tablet_id(), .method = "RaftWAL"});
     SET_WAIT_STATUS_TO(wait_state_, Idle);
-    yb::ash::RaftLogWaitStatesTracker().Track(wait_state_);
+    wait_state_registration_ = yb::ash::RaftLogWaitStatesTracker().Track(wait_state_);
   }
   DCHECK(log_min_segments_to_retain_validator_registered);
 }
@@ -641,9 +642,7 @@ void Log::Appender::Shutdown() {
     VLOG_WITH_PREFIX(1) << "Log append task stream is shut down";
     task_stream_.reset();
   }
-  if (wait_state_) {
-    yb::ash::RaftLogWaitStatesTracker().Untrack(wait_state_);
-  }
+  wait_state_registration_.Reset();
 }
 
 // This task is submitted to allocation_pool_ in order to asynchronously pre-allocate new log
@@ -772,7 +771,8 @@ Log::Log(
     background_synchronizer_wait_state_->UpdateAuxInfo(
         {.tablet_id = tablet_id_, .method = "RaftWAL"});
     SET_WAIT_STATUS_TO(background_synchronizer_wait_state_, Idle);
-    yb::ash::RaftLogWaitStatesTracker().Track(background_synchronizer_wait_state_);
+    background_synchronizer_wait_state_registration_ =
+        yb::ash::RaftLogWaitStatesTracker().Track(background_synchronizer_wait_state_);
   }
 }
 
@@ -2142,9 +2142,7 @@ Status Log::Close() {
         RETURN_NOT_OK(ReplaceSegmentInReaderUnlocked());
       }
       log_state_ = kLogClosed;
-      if (background_synchronizer_wait_state_) {
-        yb::ash::RaftLogWaitStatesTracker().Untrack(background_synchronizer_wait_state_);
-      }
+      background_synchronizer_wait_state_registration_.Reset();
       VLOG_WITH_PREFIX(1) << "Log closed";
 
       // Release FDs held by these objects.

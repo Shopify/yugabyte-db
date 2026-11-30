@@ -1701,18 +1701,14 @@ bool IsReadPointResetRequested(const ReadTimeOptionsPB& read_time_options) {
   return read_time_options.has_read_time() && !read_time_options.read_time().has_read_ht();
 }
 
-[[nodiscard]] auto DoTrackSharedMemoryPgMethodExecution(
+[[nodiscard]] std::optional<ash::WaitStateRegistration> DoTrackSharedMemoryPgMethodExecution(
     const std::shared_ptr<yb::ash::WaitStateInfo>& wait_state, const AshMetadataPB& metadata,
     const char* method_name) {
-  static std::atomic<int64_t> next_rpc_id{0};
   DCHECK(wait_state);
   wait_state->UpdateMetadataFromPB(metadata);
-  wait_state->UpdateMetadata(
-    {.rpc_request_id = next_rpc_id.fetch_add(1, std::memory_order_relaxed)});
+  wait_state->UpdateMetadata({.rpc_request_id = ash::NextPgSharedMemoryRpcRequestId()});
   wait_state->UpdateAuxInfo({.method = method_name});
-  ash::SharedMemoryPgPerformTracker().Track(wait_state);
-  return MakeOptionalScopeExit(
-      [wait_state] { ash::SharedMemoryPgPerformTracker().Untrack(wait_state); });
+  return ash::SharedMemoryPgPerformTracker().Track(wait_state);
 }
 
 template <QueryTraitsType T>

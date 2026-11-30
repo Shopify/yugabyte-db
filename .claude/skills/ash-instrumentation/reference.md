@@ -54,10 +54,14 @@ Wait event code layout (32-bit): `<4-bit Component> <4-bit Class> <8-bit reserve
 - `WaitStateInfo::UpdateTabletId(TabletIdView)` (~545): on an explicit `WaitStateInfo` ptr. Usages:
   `transaction_participant.cc:222`, `xcluster_poller.cc:844`.
 
-## Background trackers — `src/yb/ash/wait_state.cc` (~805-827)
+## Background trackers — `src/yb/ash/wait_state.cc`
 
-`WaitStateTracker` (declared in `wait_state.h`) has `Track()`, `Untrack()`, `GetWaitStates()`.
-Singleton accessors:
+`WaitStateTracker` (declared in `wait_state.h`) has `Track()`, which takes a non-null
+`WaitStateInfoPtr` and returns a move-only `WaitStateRegistration` that untracks on `Reset()` or
+destruction, and `GetWaitStates()`. Entries live in lane and hashed shards; see
+`architecture/design/ysql-ash-collection.md`. Accessors, each a never-destroyed function-local
+static (`new`-ed, built with `--ash_use_legacy_wait_state_tracker` at first use); a new tracker
+follows the same pattern:
 
 - `FlushAndCompactionWaitStatesTracker()` — RocksDB flush/compaction.
 - `RaftLogWaitStatesTracker()` — Raft log appender/sync.
@@ -73,7 +77,8 @@ Singleton accessors:
 - `GetRpcsWaitStates(...)` (~2453): iterates connections through `messenger->DumpRunningRpcs`
   (like `DumpRpcCalls`) with `get_wait_state=true`.
 - `AddWaitStatesToResponse(tracker, ...)` (~2484): iterates `tracker.GetWaitStates()`, skips
-  `kIdle`. **A new tracker must get a call here to be sampled.**
+  entries whose live `code()` is `kIdle` before `ToPB`. **A new tracker must get a call here to be
+  sampled.**
 - `ShouldIgnoreCall(req, call)` (~2398): per-RPC filter applied by `PopulateWaitStates`/
   `GetRpcsWaitStates`. Drops calls with no wait state, `kIdle`, and — when
   `req.ignore_ash_and_perform_calls()` is set — methods `ActiveSessionHistory`, `AcquireAdvisoryLock`,

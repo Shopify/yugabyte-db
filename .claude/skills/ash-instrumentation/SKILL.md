@@ -123,11 +123,18 @@ RPC handler that needs it must set it again on its own side.
 
 A lot of DocDB IO runs on background threads with no RPC to attach to. To make those visible to ASH:
 
-- Create a `WaitStateInfo` for the task, give it a `FixedQueryId`, `Track()` it on the relevant
-  `WaitStateTracker`, and `Untrack()` on teardown.
+- Create a `WaitStateInfo` for the task (`CreateIfAshIsEnabled`, null with ASH off) and give it a
+  `FixedQueryId`. Only if it is non-null, `Track()` it on the relevant `WaitStateTracker` and hold
+  the returned `WaitStateRegistration` (`yb/ash/wait_state_registration.h`, light enough for
+  headers) for as long as the task should be sampled: it untracks on `Reset()` or destruction, from
+  any thread. If a copyable callback must own it, wrap it in a `shared_ptr`, created only when the
+  wait state is non-null (see `transaction_participant.cc`).
 - Existing trackers (`src/yb/ash/wait_state.cc`): `FlushAndCompactionWaitStatesTracker`,
   `RaftLogWaitStatesTracker`, `SharedMemoryPgPerformTracker`, `XClusterPollerTracker`,
   `MinRunningHybridTimeTracker`, etc.
+- A **new** tracker is a never-destroyed accessor in `wait_state.cc`
+  (`static auto* tracker = NewTrackerFromFlags(); return *tracker;`), not a namespace-scope global:
+  registrations can be released after static destructors start.
 - The collector only samples trackers it knows about. If you add a **new** tracker, wire it into
   `ActiveSessionHistory()` in `src/yb/tserver/pg_client_service.cc` (next to the existing
   `AddWaitStatesToResponse(... Tracker() ...)` calls), otherwise the state will be entered but never
@@ -311,8 +318,9 @@ Verify the change covers all that apply:
 - [ ] Entered test: code added to `INSTANTIATE_TEST_SUITE_P` in `wait_states-itest.cc`.
 - [ ] Query-id test in `pg_ash-test.cc` (user-driven → real `query_id`; background → `FixedQueryId`).
 - [ ] Async path: `ASH_ENABLE_CONCURRENT_UPDATES()` at the handoff.
-- [ ] Background/non-RPC path: `Track`/`Untrack` on a `WaitStateTracker`, and a new tracker wired into
-      `ActiveSessionHistory()` in `pg_client_service.cc`.
+- [ ] Background/non-RPC path: a non-null wait state `Track`ed on a `WaitStateTracker`, with the
+      returned `WaitStateRegistration` held for the task's lifetime; a new tracker is a
+      never-destroyed accessor and is wired into `ActiveSessionHistory()` in `pg_client_service.cc`.
 - [ ] Background/non-RPC path: asked the user whether to reuse or add a `FixedQueryId` (not invented
       silently).
 - [ ] pg_client service-layer (`Perform` path) wait event: code added to the `Perform` allowlist in

@@ -2458,7 +2458,8 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     DCHECK_OK(local_uuid);
     resp->set_component(std::to_underlying(ash::Component::kTServer));
     for (auto& wait_state_ptr : tracker.GetWaitStates()) {
-      if (!wait_state_ptr) {
+      // Most tracked background entries are idle; skip them before building a protobuf.
+      if (!wait_state_ptr || wait_state_ptr->code() == ash::WaitStateCode::kIdle) {
         continue;
       }
       WaitStateInfoPB wait_state_pb;
