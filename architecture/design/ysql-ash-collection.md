@@ -144,9 +144,11 @@ sample, so they are not walked. For each call the visitor:
 3. builds the `WaitStateInfoPB` (`ToPB`) and skips it if `ShouldIgnoreCall` rejects the protobuf;
 4. appends the protobuf to its reactor's samples.
 
-Only kept calls get a protobuf. The code can change between steps 2 and 3, and step 3 makes the kept
-set exactly what filtering the protobufs alone would keep. `ShouldIgnoreCall(ignore, code, method)`
-is the one filter, with an overload for each form; the `Perform` allowlist lives there.
+Only kept calls get a protobuf. A call is kept only if it passes both checks, so no kept sample
+contradicts the filter as its protobuf records it. The two checks read the code at slightly
+different moments, so the kept set differs from filtering a single snapshot only for calls whose
+code changes between steps 2 and 3. `ShouldIgnoreCall(ignore, code, method)` is the one filter,
+with an overload for each form; the `Perform` allowlist lives there.
 
 The handler then samples the visited reactors' outputs in reactor order, and the local calls, which
 `Messenger::VisitLocalCalls` visits on the handler thread with the same filter: the messenger's own

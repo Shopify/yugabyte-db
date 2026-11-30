@@ -46,6 +46,8 @@
 
 #include <gtest/gtest.h>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/strings/human_readable.h"
 
@@ -1153,7 +1155,8 @@ bool AllExpired(const std::vector<std::weak_ptr<int>>& tokens) {
 } // namespace
 
 // The walk visits exactly the inbound calls that DumpRunningRpcs lists, while the same messenger
-// also has outbound calls in flight on its client connections.
+// also has outbound calls in flight on its client connections, and marks the caller as waiting on
+// reactors before it posts.
 TEST_F(TestRpc, VisitInboundCallsMatchesDump) {
   auto server = StartTestServer(TestServerOptions());
   auto* messenger = server.messenger();
@@ -1185,8 +1188,24 @@ TEST_F(TestRpc, VisitInboundCallsMatchesDump) {
   const auto dumped_before = DumpedInboundCalls(messenger);
   auto record = std::make_shared<WalkRecord>();
   std::vector<std::weak_ptr<int>> tokens;
+  // A reactor may visit the caller's own call as soon as its task is posted, so the caller's wait
+  // code is already kDumpRunningRpc_WaitOnReactor when the factory runs, just before posting.
+  auto caller_wait_state = std::make_shared<ash::WaitStateInfo>();
+  ADOPT_WAIT_STATE(caller_wait_state);
+  SET_WAIT_STATUS(OnCpu_Active);
+  std::vector<ash::WaitStateCode> codes_in_factory;
   const auto walk = messenger->VisitInboundCallsOnAllReactors(
-      RecordingVisitorFactory(record, &tokens), CoarseMonoClock::now() + kSleep / 2);
+      [factory = RecordingVisitorFactory(record, &tokens), &codes_in_factory, &caller_wait_state](
+          size_t index) {
+        codes_in_factory.push_back(caller_wait_state->code());
+        return factory(index);
+      },
+      CoarseMonoClock::now() + kSleep / 2);
+  ASSERT_EQ(caller_wait_state->code(), ash::WaitStateCode::kOnCpu_Active);
+  ASSERT_EQ(
+      codes_in_factory,
+      std::vector<ash::WaitStateCode>(
+          walk.num_reactors, ash::WaitStateCode::kDumpRunningRpc_WaitOnReactor));
   const auto dumped_after = DumpedInboundCalls(messenger);
 
   ASSERT_EQ(walk.num_reactors, static_cast<size_t>(kDefaultServerMessengerOptions.n_reactors));
@@ -1218,7 +1237,7 @@ TEST_F(TestRpc, VisitInboundCallsMatchesDump) {
 // visited, and the delay holds up no reactor: an ordinary call is served meanwhile. The late visits
 // then run on their own reactors and release their visitors.
 TEST_F(TestRpc, VisitInboundCallsDeadline) {
-  constexpr auto kDelay = 2000ms;
+  constexpr auto kDelay = 2000ms * kTimeMultiplier;
   constexpr auto kWait = 200ms;
   HostPort server_addr;
   StartTestServer(&server_addr);
@@ -1246,7 +1265,7 @@ TEST_F(TestRpc, VisitInboundCallsDeadline) {
   const auto walk_time = CoarseMonoClock::now() - start;
   LOG(INFO) << "Walk returned after " << AsString(walk_time);
   ASSERT_GE(walk_time, kWait);
-  ASSERT_LT(walk_time, kWait + 500ms);
+  ASSERT_LT(walk_time, kWait + 500ms * kTimeMultiplier);
   ASSERT_EQ(walk.num_reactors, static_cast<size_t>(kDefaultServerMessengerOptions.n_reactors));
   ASSERT_TRUE(walk.visited.empty()) << AsString(walk.visited);
   ASSERT_EQ(walk.num_aborted, 0U);
@@ -1273,7 +1292,7 @@ TEST_F(TestRpc, VisitInboundCallsDeadline) {
 // reactor's visitor never runs and is released: when the post fails, when a posted task is aborted,
 // and when a delayed visit is pending at shutdown.
 TEST_F(TestRpc, VisitInboundCallsDuringShutdown) {
-  constexpr auto kLongWait = 30s;
+  constexpr auto kLongWait = 30s * kTimeMultiplier;
   StringWaiterLogSink leaked_tasks_sink("Scheduled tasks is not empty");
 
   // Posted tasks racing shutdown, then posts that fail once the reactors are closed.
@@ -1334,9 +1353,9 @@ TEST_F(TestRpc, VisitInboundCallsDuringShutdown) {
       walk_returned = true;
     });
     // The walk's task is queued behind the blocking one; shutdown then aborts it.
-    SleepFor(200ms);
+    SleepFor(200ms * kTimeMultiplier);
     threads.AddThreadFunctor([&messenger] { messenger->Shutdown(); });
-    SleepFor(100ms);
+    SleepFor(100ms * kTimeMultiplier);
     ASSERT_FALSE(walk_returned);
     unblock.CountDown();
     threads.JoinAll();
@@ -1353,9 +1372,9 @@ TEST_F(TestRpc, VisitInboundCallsDuringShutdown) {
     Proxy proxy(client.get(), HostPort::FromBoundEndpoint(server.bound_endpoint()));
     std::vector<SleepCall> calls(1);
     CountDownLatch latch(calls.size());
-    StartSleepCalls(&proxy, 1s, calls, &latch);
+    StartSleepCalls(&proxy, 1s * kTimeMultiplier, calls, &latch);
     ASSERT_OK(WaitFor(
-        [messenger] { return DumpedInboundCalls(messenger).size() == 1; }, 10s,
+        [messenger] { return DumpedInboundCalls(messenger).size() == 1; }, 10s * kTimeMultiplier,
         "Call in flight"));
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ash_reactor_walk_delay_ms) =
@@ -1412,7 +1431,8 @@ TEST_F(TestRpc, VisitLocalCalls) {
   for (const auto& call : calls) {
     ASSERT_OK(call.controller.status());
   }
-  ASSERT_OK(WaitFor([&visit] { return visit().empty(); }, 10s, "Local calls done"));
+  ASSERT_OK(WaitFor(
+      [&visit] { return visit().empty(); }, 10s * kTimeMultiplier, "Local calls done"));
   server.Shutdown();
 }
 

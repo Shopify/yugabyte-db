@@ -979,7 +979,6 @@ class InboundCallsWalk {
   void Aborted(size_t index) { Complete(index, SlotState::kAborted); }
 
   InboundCallsWalkResult Wait(CoarseTimePoint deadline) {
-    SCOPED_WAIT_STATUS(DumpRunningRpc_WaitOnReactor);
     UniqueLock lock(mutex_);
     while (num_pending_ != 0) {
       if (deadline == CoarseTimePoint::max()) {
@@ -1037,6 +1036,8 @@ class InboundCallsWalk {
 InboundCallsWalkResult Messenger::VisitInboundCallsOnAllReactors(
     const InboundCallVisitorFactory& visitor_factory, CoarseTimePoint deadline) {
   DCHECK(!Reactor::IsReactorThread());
+  // Set before posting, so that a reactor visiting the caller's own call sees this code.
+  SCOPED_WAIT_STATUS(DumpRunningRpc_WaitOnReactor);
   // reactors_ does not change after Init.
   const auto num_reactors = reactors_.size();
   auto walk = std::make_shared<InboundCallsWalk>(num_reactors);

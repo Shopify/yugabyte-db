@@ -2429,9 +2429,10 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
         method);
   }
 
-  // Appends the wait state of call to samples unless it is filtered out. The code can change
-  // between the live check and ToPB, so the protobuf is checked again, which keeps the result equal
-  // to filtering the protobuf alone.
+  // Appends the wait state of call to samples unless it is filtered out. A call is kept only if it
+  // passes both the live check and the check of its protobuf, so no kept sample contradicts the
+  // filter. The two checks read the code at slightly different moments; the result differs from
+  // filtering a single snapshot only for a call whose code changes in between.
   static void CollectCallWaitState(
       rpc::InboundCall& call, bool ignore_ash_and_perform_calls, bool export_wait_state_names,
       std::vector<WaitStateInfoPB>& samples) {
