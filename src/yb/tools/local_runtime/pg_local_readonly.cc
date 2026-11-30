@@ -90,6 +90,7 @@ DECLARE_bool(enable_object_lock_fastpath);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(enable_ysql_conn_mgr);
 DECLARE_bool(enable_ysql_conn_mgr_stats);
+DECLARE_bool(legacy_ybctid_batch_pagination);
 DECLARE_int32(pgsql_proxy_webserver_port);
 DECLARE_bool(rpc_server_allow_ephemeral_ports);
 DECLARE_bool(ysql_disable_index_backfill);
@@ -931,12 +932,11 @@ class FrozenCatalog {
     ReadRestartData restart;
     docdb::PgsqlReadOperation operation(data, *response, &rows, &restart);
     const auto row_count = VERIFY_RESULT(operation.Execute());
-    if (response->has_paging_state()) {
-      response->mutable_paging_state()->set_total_num_rows_read(
-          request.paging_state().total_num_rows_read() + row_count);
-    }
+    // As Tablet::CreatePagingStateForRead: a page DocDB left in this partition stays there,
+    // otherwise the scan moves on to the next one. A page naming neither, such as a ybctid
+    // batch's not-found keys with no partition left to retry them in, ends the scan.
     if (table.application && request.is_forward_scan() && request.return_paging_state() &&
-        response->paging_state().next_row_key().empty() &&
+        !response->paging_state().has_next_partition_key() &&
         request.partition_column_values().empty() && !request.has_ybctid_column_value()) {
       const auto& end = table.partitions[tablet_index].partition_key_end();
       if (!end.empty() &&
@@ -945,8 +945,15 @@ class FrozenCatalog {
         auto* paging = response->mutable_paging_state();
         paging->dup_next_partition_key(end);
         paging->dup_next_tablet_bound(end);
-        paging->set_total_num_rows_read(request.paging_state().total_num_rows_read() + row_count);
       }
+    }
+    if (response->has_paging_state() && !response->paging_state().has_next_partition_key() &&
+        !response->paging_state().has_next_row_key()) {
+      response->clear_paging_state();
+    }
+    if (response->has_paging_state()) {
+      response->mutable_paging_state()->set_total_num_rows_read(
+          request.paging_state().total_num_rows_read() + row_count);
     }
     SCHECK(!restart.is_valid(), IllegalState, "Local transaction requested read restart");
     response->set_status(PgsqlResponsePB::PGSQL_STATUS_OK);
@@ -2407,12 +2414,6 @@ class ReadonlyService : public UnsupportedPgClientService,
     // The catalog transaction excludes every other writer, so its begin time is its snapshot.
     state.snapshot =
         transaction_owner_ == session.id ? HybridTime::kInvalid : session.read_point;
-    if (catalog_.transaction_) {
-      SCHECK(
-          !req.options().read_time_options().restart_transaction() &&
-              req.options().read_time_options().read_time_manipulation() != tserver::RESTART,
-          NotSupported, "Catalog transaction restarts are not supported");
-    }
     return Status::OK();
   }
 
@@ -2709,6 +2710,45 @@ class ReadonlyService : public UnsupportedPgClientService,
     if (finished) Wake(*finished);
   }
 
+  // PgGate retries a transaction's first statement after a conflict on the bumped txn serial
+  // (DEFAULT), or after a read restart on the same one. As on a tablet server, the failed
+  // attempt's transaction, catalog lease and read point go before the retry takes new ones. Reads
+  // here never restart, so no read limits are returned.
+  void RestartTransactionForRetry(
+      const tserver::PgRestartTransactionForRetryRequestPB* req,
+      tserver::PgRestartTransactionForRetryResponsePB* resp, rpc::RpcContext context) override {
+    using Kind = tserver::PgRestartTransactionForRetryRequestPB;
+    std::lock_guard lock(mutex_);
+    auto status = CheckSession(req->session_id());
+    std::optional<TransactionId> replaced;
+    if (status.ok() && req->kind() != Kind::FETCH_GLOBAL_LOCAL_LIMITS_ONLY) {
+      auto& session = *sessions_.at(req->session_id());
+      CancelWaiter(session, OvertakenWait());
+      status = CheckNoPending(session);
+      if (status.ok() && req->kind() != Kind::DEFAULT &&
+          req->kind() != Kind::REPLACE_DIST_TRANSACTION_ONLY) {
+        status = STATUS_FORMAT(InvalidArgument, "Unexpected retry kind: $0", req->kind());
+      }
+      if (status.ok() && transaction_owner_ == session.id) {
+        status = STATUS(NotSupported, "Catalog transaction restarts are not supported");
+      }
+      if (status.ok() && session.native_txn) {
+        replaced = session.native_txn;
+        status = catalog_.transaction_->NativeTransactions().Abort(*replaced);
+        // Conflict arbitration may already have aborted it; finished write-less ones are gone.
+        if (status.IsNotFound()) status = Status::OK();
+      }
+      if (status.ok()) {
+        if (exclusive_owner_ == session.id) exclusive_owner_ = 0;
+        session.ResetTransaction();
+        session.read_point = HybridTime::kInvalid;
+      }
+    }
+    TEST_SYNC_POINT("LocalRuntime::RestartTransactionForRetry");
+    Respond(status, resp, context);
+    if (replaced) Wake(*replaced);
+  }
+
   void ReleaseSessionObjectLock(
       const tserver::PgReleaseSessionObjectLockRequestPB* req,
       tserver::PgReleaseSessionObjectLockResponsePB* resp, rpc::RpcContext context) override {
@@ -2901,6 +2941,9 @@ class ReadonlyPgServer::Impl : public pgwrapper::PgWrapperContext {
         data->SetYsqlDbCatalogVersion(index, catalog_.versions_.at(oid));
       }
     }
+    // A new universe promotes this AutoFlag. Legacy mode cannot page through a ybctid batch with
+    // keys it did not find, which a client-built ybctid such as a new OID's check often has.
+    FLAGS_legacy_ybctid_batch_pagination = false;
     // Let the connecting backend build its own relcache, without a tserver-spawned helper.
     FLAGS_ysql_enable_relcache_init_optimization = false;
     FLAGS_pgsql_proxy_webserver_port = 0;

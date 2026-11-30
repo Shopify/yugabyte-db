@@ -1097,7 +1097,8 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
     RETURN_NOT_OK(
         detail::CheckFields(
             page, {"table_id", "next_partition_key", "next_row_key", "total_num_rows_read",
-                   "read_time", "next_tablet_bound"}));
+                   "read_time", "next_tablet_bound", "batch_keys_processed",
+                   "batch_keys_missing"}));
     SCHECK(
         !page.has_table_id() || page.table_id() == request.table_id(), InvalidArgument,
         "Paging table mismatch");
@@ -1307,12 +1308,11 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
     const auto row_count = VERIFY_RESULT(operation.Execute());
     SCHECK(!restart.is_valid(), NotSupported, "Native SQL read restart is not supported");
     if (response->status() != PgsqlResponsePB::PGSQL_STATUS_OK) return Status::OK();
-    if (response->has_paging_state()) {
-      response->mutable_paging_state()->set_total_num_rows_read(
-          page.total_num_rows_read() + row_count);
-    }
+    // As Tablet::CreatePagingStateForRead: a page DocDB left in this partition stays there,
+    // otherwise the scan moves on to the next one. A page naming neither, such as a ybctid
+    // batch's not-found keys with no partition left to retry them in, ends the scan.
     if (request.is_forward_scan() && request.return_paging_state() &&
-        response->paging_state().next_row_key().empty() &&
+        !response->paging_state().has_next_partition_key() &&
         request.partition_column_values().empty() && !request.has_ybctid_column_value()) {
       const auto& end = partition.partition_key_end();
       if (!end.empty() &&
@@ -1321,8 +1321,15 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
         auto* paging = response->mutable_paging_state();
         paging->dup_next_partition_key(end);
         paging->dup_next_tablet_bound(end);
-        paging->set_total_num_rows_read(page.total_num_rows_read() + row_count);
       }
+    }
+    if (response->has_paging_state() && !response->paging_state().has_next_partition_key() &&
+        !response->paging_state().has_next_row_key()) {
+      response->clear_paging_state();
+    }
+    if (response->has_paging_state()) {
+      response->mutable_paging_state()->set_total_num_rows_read(
+          page.total_num_rows_read() + row_count);
     }
     if (response->has_paging_state())
       time.ToPB(response->mutable_paging_state()->mutable_read_time());

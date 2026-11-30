@@ -1701,6 +1701,29 @@ TEST_F(ReadonlyPgServerTest, EnumTypes) {
   ASSERT_EQ(ASSERT_RESULT(c.FetchRow<int64_t>("SELECT count(*) FROM pg_enum")), 0);
 }
 
+// A ybctid batch that misses keys ends instead of paging forever: a new OID's uniqueness check
+// in CREATE TABLE, a primary-key IN list, and a batch that pages after its missing keys.
+TEST_F(ReadonlyPgServerTest, YbctidBatchesWithMissingKeys) {
+  auto server = ASSERT_RESULT(
+      ReadonlyPgServer::Start(
+          GetTestPath("ybctid-batches"), Snapshot(), AllocateFreePort(),
+          CatalogMode::kSerializedTransactions));
+  auto c = ASSERT_RESULT(Connect(*server));
+  ASSERT_OK(c.Execute("SET statement_timeout = '30s'"));
+  ASSERT_OK(c.Execute("CREATE TABLE batched(k int PRIMARY KEY, pad text)"));
+  ASSERT_OK(c.Execute(
+      "INSERT INTO batched SELECT g, repeat('x', 20000) FROM generate_series(1, 300) g"));
+  ASSERT_EQ(
+      ASSERT_RESULT(c.FetchRow<int64_t>(
+          "SELECT count(*) FROM batched WHERE k IN (1, 100000, 2, 200000, 3)")),
+      3);
+  ASSERT_OK(c.Execute("SET yb_fetch_size_limit = '64kB'"));
+  ASSERT_EQ(
+      ASSERT_RESULT(c.FetchRow<int64_t>(
+          "SELECT count(*) FROM batched WHERE k IN (SELECT g FROM generate_series(1, 400) g)")),
+      300);
+}
+
 // Savepoint rollbacks are unlimited, in a data transaction and in one with catalog changes: over
 // a thousand ROLLBACK TO SAVEPOINT cycles keep the writes around them and drop the rolled-back
 // ones, including a rolled-back CREATE TABLE. Read committed adds a statement subtransaction per
@@ -1785,6 +1808,53 @@ TEST_F(ReadonlyPgServerTest, CatalogStagingLimit) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_max_write_batch_bytes) = limit;
   ASSERT_OK(c.Execute("DROP SCHEMA wide CASCADE"));
   ASSERT_TRUE(ASSERT_RESULT(c.FetchRow<bool>("SELECT to_regnamespace('wide') IS NULL")));
+}
+
+// PgGate retries a repeatable read transaction whose first statement conflicts, autocommit or in a
+// block, replacing the transaction through RestartTransactionForRetry; the retry succeeds once the
+// blocker commits.
+TEST_F(ReadonlyPgServerTest, ConflictRetryReplacesTransaction) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_wait_on_conflict) = false;
+  auto server = ASSERT_RESULT(
+      ReadonlyPgServer::Start(
+          GetTestPath("conflict-retry"), Snapshot(), AllocateFreePort(),
+          CatalogMode::kSerializedTransactions));
+  auto blocker = ASSERT_RESULT(Connect(*server));
+  ASSERT_OK(blocker.Execute("CREATE TABLE retried(k int PRIMARY KEY, v int)"));
+  ASSERT_OK(blocker.Execute("INSERT INTO retried VALUES (1, 0)"));
+  auto retrier = ASSERT_RESULT(Connect(*server));
+  ASSERT_OK(retrier.Execute("SET default_transaction_isolation = 'repeatable read'"));
+  ASSERT_OK(retrier.Execute("SET yb_max_query_layer_retries = 1000"));
+  std::atomic<size_t> restarts{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("LocalRuntime::RestartTransactionForRetry", [&restarts](void*) {
+    ++restarts;
+  });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([sync] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  for (const bool block : {false, true}) {
+    ASSERT_OK(blocker.Execute("BEGIN"));
+    ASSERT_OK(blocker.Execute("UPDATE retried SET v = v + 1 WHERE k = 1"));
+    const auto before = restarts.load();
+    TestThreadHolder threads;
+    threads.AddThreadFunctor([&blocker, &restarts, before] {
+      // The commit lands while the retrier is retrying; without retries it never waits long.
+      WARN_NOT_OK(
+          WaitFor([&] { return restarts.load() > before; }, 30s, "waiting for a retry"),
+          "No retry observed");
+      ASSERT_OK(blocker.Execute("COMMIT"));
+    });
+    if (block) ASSERT_OK(retrier.Execute("BEGIN"));
+    ASSERT_OK(retrier.Execute("UPDATE retried SET v = v + 10 WHERE k = 1"));
+    if (block) ASSERT_OK(retrier.Execute("COMMIT"));
+    threads.JoinAll();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_GT(restarts.load(), before);
+  }
+  ASSERT_EQ(ASSERT_RESULT(retrier.FetchRow<int32_t>("SELECT v FROM retried WHERE k = 1")), 22);
 }
 
 // Conflicts with pending transactions wait as in tablet wait queues, and lock status reports the
