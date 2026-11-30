@@ -15,11 +15,13 @@
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/util/backoff_waiter.h"
-#include "yb/util/debug.h"
 #include "yb/util/curl_util.h"
+#include "yb/util/debug.h"
 #include "yb/util/json_document.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/test_thread_holder.h"
+
+#include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -466,6 +468,20 @@ class PgAshLanesTest : public PgAshTest {
     }
     return Status::OK();
   }
+};
+
+// A circular buffer of 16 KiB, 128 samples, which the collector wraps around within seconds.
+class PgAshSmallBufferTest : public PgAshSingleNode {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    options->extra_tserver_flags.push_back(
+        Format("--ysql_yb_ash_circular_buffer_size=$0", kBufferKiB));
+    PgAshSingleNode::UpdateMiniClusterOptions(options);
+  }
+
+ protected:
+  static constexpr int kBufferKiB = 16;
+  static constexpr size_t kBufferSamples = kBufferKiB * 1024 / sizeof(YbcAshSample);
 };
 
 class YbAshV2Test : public PgAshSingleNode {
@@ -2448,6 +2464,48 @@ TEST_F(PgAshTest, SampleSizeRuntimeChange) {
   for (int sample_size : {2, 4, 500}) {
     since_ms = ASSERT_RESULT(set_sample_size(sample_size));
     ASSERT_OK(wait_for_sample_size(sample_size, since_ms));
+  }
+}
+
+// The view copies the buffer in batches, each under the buffer lock. With small, slow batches the
+// collector overwrites samples the read has not reached yet; those are skipped, so the rows still
+// come back oldest first.
+TEST_F_EX(PgAshTest, BatchedReadSkipsOverwrittenSamples, PgAshSmallBufferTest) {
+  constexpr int kSessions = 5;
+  std::vector<int32_t> pids;
+  auto cleanup = ScopeExit([this, &pids] {
+    for (auto pid : pids) {
+      WARN_NOT_OK(CancelBackend(pid), "cancel sleeper");
+    }
+    thread_holder_.Stop();
+  });
+  for (int i = 0; i != kSessions; ++i) {
+    pids.push_back(ASSERT_RESULT(StartSleepingSession()));
+  }
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    return VERIFY_RESULT(conn_->FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM yb_active_session_history")) ==
+        static_cast<int64_t>(kBufferSamples);
+  }, 30s * kTimeMultiplier, "circular buffer full"));
+
+  // Two samples per batch, 50 ms apart: slower than the collector stores at least five samples
+  // per 50 ms cycle.
+  auto reader = ASSERT_RESULT(Connect());
+  ASSERT_OK(reader.Execute("SET yb_test_ash_read_batch_size = 2"));
+  ASSERT_OK(reader.Execute("SET yb_test_ash_read_batch_delay_ms = 50"));
+  for (int read = 0; read != 3; ++read) {
+    const auto sample_times = ASSERT_RESULT(reader.FetchRows<int64_t>(
+        "SELECT (extract(epoch FROM sample_time) * 1000000)::bigint "
+        "FROM yb_active_session_history"));
+    LOG(INFO) << "Read " << read << ": " << sample_times.size() << " of " << kBufferSamples
+              << " samples";
+    ASSERT_FALSE(sample_times.empty());
+    for (size_t i = 1; i < sample_times.size(); ++i) {
+      ASSERT_LE(sample_times[i - 1], sample_times[i])
+          << "row " << i << ": " << AsString(sample_times);
+    }
+    // The collector overwrote samples during the read, and they were skipped.
+    ASSERT_LT(sample_times.size(), kBufferSamples);
   }
 }
 

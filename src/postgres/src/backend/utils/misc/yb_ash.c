@@ -53,6 +53,7 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
+#include "utils/tuplestore.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
@@ -74,12 +75,17 @@
 
 #define MAX_NESTED_QUERY_LEVEL 64
 
+/* Samples yb_active_session_history copies per buffer lock acquisition */
+#define YB_ASH_READ_BATCH_SIZE 4096
+
 /* GUC variables */
 bool		yb_enable_ash;
 int			yb_ash_circular_buffer_size;
 int			yb_ash_sampling_interval_ms;
 int			yb_ash_sample_size;
 int			yb_ash_tserver_fetch_timeout_ms;
+int			yb_test_ash_read_batch_size;
+int			yb_test_ash_read_batch_delay_ms;
 
 /* Saved hook values in case of unload */
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
@@ -96,6 +102,8 @@ typedef struct YbAsh
 	LWLock		lock;			/* Protects the circular buffer */
 	int			index;			/* Index to insert new buffer entry */
 	int			max_entries;	/* Maximum # of entries in the buffer */
+	/* Samples ever stored: sample n is in slot n % max_entries */
+	uint64		total_written;
 	/* Collector progress, written only by the collector */
 	pg_atomic_uint64 cycles;	/* Sampling cycles completed */
 	pg_atomic_uint64 fetch_failures;	/* TServer fetches that failed,
@@ -418,6 +426,7 @@ YbAshShmemInit(void)
 		LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
 		yb_ash->index = 0;
 		yb_ash->max_entries = yb_ash_cb_max_entries();
+		yb_ash->total_written = 0;
 		pg_atomic_init_u64(&yb_ash->cycles, 0);
 		pg_atomic_init_u64(&yb_ash->fetch_failures, 0);
 		pg_atomic_init_u64(&yb_ash->fetch_timeouts, 0);
@@ -1198,6 +1207,7 @@ YbAshResizePgSamples(void)
 static void
 YbAshIncrementCircularBufferIndex(void)
 {
+	++yb_ash->total_written;
 	if (++yb_ash->index == yb_ash->max_entries)
 		yb_ash->index = 0;
 }
@@ -1437,83 +1447,161 @@ GetAshIndexesFromInput(FunctionCallInfo fcinfo, int *start_idx, int *end_idx)
 					   !is_end_time_null);
 }
 
-static void
-yb_active_session_history_init(FunctionCallInfo fcinfo,
-							   FuncCallContext *funcctx)
+/*
+ * The number of samples of a [start_index, end_index) range of the circular
+ * buffer, as returned by GetAshIndexesFromInput. Called under the buffer lock.
+ */
+static uint64
+YbAshNumSamplesInRange(int start_index, int end_index)
 {
-	MemoryContext oldcontext;
-	TupleDesc	tupdesc;
-	int			start_index;
-	int			end_index;
-	YbcAshSample *samples = NULL;
-
-	funcctx = SRF_FIRSTCALL_INIT();
-	oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
-
-	/* Build a tuple descriptor for our result type */
-	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		ereport(ERROR,
-				(errmsg_internal("return type must be a row type")));
-
-	funcctx->tuple_desc = BlessTupleDesc(tupdesc);
+	if (start_index == -1 || end_index == -1)	/* No data */
+		return 0;
+	if (start_index > end_index)	/* Range wraps around */
+		return (yb_ash->max_entries - start_index) + end_index;
+	if (start_index != end_index)	/* Simple sequential range */
+		return end_index - start_index;
 
 	/*
-	 * The samples to return are copied under the buffer lock, and rows are
-	 * built from the copy. The lock is never held between calls: a caller
-	 * may stop iterating early (for example under a LIMIT) and keep the
-	 * backend open, which would block the collector's store indefinitely.
+	 * If start index and end index are same, either the buffer is empty, or
+	 * the buffer has wrapped around and we need to scan the entire buffer.
 	 */
-	YbAshAcquireBufferLock(false /* exclusive */ );
-
-	GetAshIndexesFromInput(fcinfo, &start_index, &end_index);
-
-	if (start_index == -1 || end_index == -1)	/* No data */
-		funcctx->max_calls = 0;
-	else if (start_index > end_index)	/* Range wraps around */
-		funcctx->max_calls = (yb_ash->max_entries - start_index) + end_index;
-	else						/* Simple sequential range */
-	{
-		if (start_index != end_index)
-			funcctx->max_calls = end_index - start_index;
-		else
-		{
-			/*
-			 * If start index and end index are same, either the buffer is
-			 * empty, or the buffer has wrapped around and we need to scan
-			 * the entire buffer.
-			 */
-			if (yb_ash->circular_buffer[start_index].sample_time != 0)
-				funcctx->max_calls = yb_ash->max_entries;
-			else
-				funcctx->max_calls = 0;
-		}
-	}
-
-	if (funcctx->max_calls > 0)
-	{
-		int			first_part = Min(funcctx->max_calls,
-									 yb_ash->max_entries - start_index);
-
-		samples = MemoryContextAllocHuge(funcctx->multi_call_memory_ctx,
-										 funcctx->max_calls * sizeof(YbcAshSample));
-		memcpy(samples, &yb_ash->circular_buffer[start_index],
-			   first_part * sizeof(YbcAshSample));
-		memcpy(samples + first_part, yb_ash->circular_buffer,
-			   (funcctx->max_calls - first_part) * sizeof(YbcAshSample));
-	}
-
-	YbAshReleaseBufferLock();
-
-	funcctx->user_fctx = samples;
-
-	MemoryContextSwitchTo(oldcontext);
+	if (yb_ash->circular_buffer[start_index].sample_time != 0)
+		return yb_ash->max_entries;
+	return 0;
 }
 
+static void
+YbAshPutSampleTuple(ReturnSetInfo *rsinfo, YbcAshSample *sample, int ncols)
+{
+	Datum		values[ncols];
+	bool		nulls[ncols];
+	int			j = 0;
+	YbcAshMetadata *metadata = &sample->metadata;
+	pg_uuid_t	root_request_id;
+	pg_uuid_t	top_level_node_id;
+
+	/* A slot that has never been written */
+	if (sample->sample_time == 0)
+		return;
+
+	memset(values, 0, sizeof(values));
+	memset(nulls, 0, sizeof(nulls));
+
+	/* Build the output tuple values */
+	values[j++] = TimestampTzGetDatum(sample->sample_time);
+
+	uchar_to_uuid(metadata->root_request_id, &root_request_id);
+	values[j++] = UUIDPGetDatum(&root_request_id);
+
+	if (sample->rpc_request_id != 0)
+		values[j++] = Int64GetDatum(sample->rpc_request_id);
+	else
+		nulls[j++] = true;
+
+	values[j++] =
+		CStringGetTextDatum(YBCGetWaitEventComponent(sample->encoded_wait_event_code));
+	values[j++] =
+		CStringGetTextDatum(YBCGetWaitEventClass(sample->encoded_wait_event_code));
+	values[j++] =
+		CStringGetTextDatum(pgstat_get_wait_event(sample->encoded_wait_event_code));
+
+	uchar_to_uuid(sample->top_level_node_id, &top_level_node_id);
+	values[j++] = UUIDPGetDatum(&top_level_node_id);
+
+	values[j++] = UInt64GetDatum(metadata->qp.query_id);
+	values[j++] = Int32GetDatum(metadata->pid);
+
+	if (metadata->addr_family == AF_INET || metadata->addr_family == AF_INET6)
+	{
+		char		client_node_ip[48]; /* 22 bytes for ipv4, 48 for ipv6 */
+
+		client_ip_to_string(metadata->client_addr, metadata->client_port,
+							metadata->addr_family, client_node_ip);
+		values[j++] = CStringGetTextDatum(client_node_ip);
+	}
+	else
+	{
+		/*
+		 * internal operations such as flushes and compactions are not
+		 * tied to any client and they might have the addr_family as
+		 * AF_UNSPEC
+		 */
+		Assert(metadata->addr_family == AF_UNIX || metadata->addr_family == AF_UNSPEC);
+		nulls[j++] = true;
+	}
+
+	if (sample->aux_info[0] == '\0')
+		nulls[j++] = true;
+	else if (YBCGetWaitEventAuxKind(sample->encoded_wait_event_code) ==
+			 YB_ASH_AUX_PGGATE_RPC)
+	{
+		char	   *end;
+		unsigned long rpc = strtoul(sample->aux_info, &end, 10);
+		const char *name = *end == '\0' ? YBCGetPggateRPCName(rpc) : "";
+
+		/* Report the stored value if it does not name an RPC. */
+		values[j++] = CStringGetTextDatum(name[0] != '\0' ? name : sample->aux_info);
+	}
+	else
+
+		/*
+		 * A relation OID and a tablet id/table id are both reported as
+		 * stored.
+		 */
+		values[j++] = CStringGetTextDatum(sample->aux_info);
+
+	values[j++] = Float4GetDatum(sample->sample_weight);
+
+	if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V2)
+		values[j++] =
+			CStringGetTextDatum(pgstat_get_wait_event_type(sample->encoded_wait_event_code));
+
+	if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V3)
+		values[j++] = ObjectIdGetDatum(metadata->database_id);
+
+	if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V4)
+		values[j++] =
+			UInt32GetDatum(YBCAshNormalizeComponentForTServerEvents(sample->encoded_wait_event_code, true));
+
+	if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V5)
+		values[j++] = Int64GetDatum(metadata->pss_mem_bytes);
+
+	if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V6)
+		values[j++] = ObjectIdGetDatum(metadata->user_id);
+
+	if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V7)
+		values[j++] = UInt64GetDatum(metadata->qp.plan_id);
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+/*
+ * Returns the samples of the requested time range, oldest first.
+ *
+ * The samples are copied out of the circular buffer in batches, each under
+ * the buffer lock (shared), and their rows are built into the result
+ * tuplestore after the lock is released. A reader therefore holds the lock
+ * for at most one batch copy, never between calls or across tuplestore I/O,
+ * and its memory is one batch plus the tuplestore's work_mem.
+ *
+ * Batches are located by absolute sample position (total_written), fixed when
+ * the range is computed. A sample the collector overwrites before its batch is
+ * copied is skipped, so the result stays in sample order without duplicates;
+ * samples stored after the range was computed are not returned.
+ */
 Datum
 yb_active_session_history(PG_FUNCTION_ARGS)
 {
-	FuncCallContext *funcctx = NULL;
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	static int	ncols = 0;
+	int			start_index;
+	int			end_index;
+	int			batch_size;
+	uint64		pos;
+	uint64		end_pos;
+	YbcAshSample *batch;
+	MemoryContext batch_context;
+	MemoryContext oldcontext;
 
 	/* ASH must be loaded first */
 	if (!yb_ash)
@@ -1524,121 +1612,65 @@ yb_active_session_history(PG_FUNCTION_ARGS)
 	if (ncols < ACTIVE_SESSION_HISTORY_COLS_V7)
 		ncols = YbGetNumberOfFunctionOutputColumns(F_YB_ACTIVE_SESSION_HISTORY);
 
-	/* Stuff done only on the first call of the function */
-	if (SRF_IS_FIRSTCALL())
-		yb_active_session_history_init(fcinfo, funcctx);
+	InitMaterializedSRF(fcinfo, 0);
 
-	funcctx = SRF_PERCALL_SETUP();
-	if (funcctx->call_cntr < funcctx->max_calls)
-	{
-		Datum		values[ncols];
-		bool		nulls[ncols];
-		HeapTuple	tuple;
-		YbcAshSample *samples = funcctx->user_fctx;
+	batch_size = Min(yb_test_ash_read_batch_size > 0 ?
+					 yb_test_ash_read_batch_size : YB_ASH_READ_BATCH_SIZE,
+					 yb_ash->max_entries);
+	batch = palloc(batch_size * sizeof(YbcAshSample));
+	batch_context = AllocSetContextCreate(CurrentMemoryContext,
+										  "YB ASH read batch",
+										  ALLOCSET_DEFAULT_SIZES);
 
-		int			j = 0;
-
-		YbcAshSample *sample = &samples[funcctx->call_cntr];
-		YbcAshMetadata *metadata = &sample->metadata;
-
-		pg_uuid_t	root_request_id;
-		pg_uuid_t	top_level_node_id;
-
-		if (sample->sample_time == 0)
-		{
-			/* The circular buffer is not fully filled yet */
-			SRF_RETURN_DONE(funcctx);
-		}
-
-		memset(values, 0, sizeof(values));
-		memset(nulls, 0, sizeof(nulls));
-
-		/* Build the output tuple values */
-		values[j++] = TimestampTzGetDatum(sample->sample_time);
-
-		uchar_to_uuid(metadata->root_request_id, &root_request_id);
-		values[j++] = UUIDPGetDatum(&root_request_id);
-
-		if (sample->rpc_request_id != 0)
-			values[j++] = Int64GetDatum(sample->rpc_request_id);
-		else
-			nulls[j++] = true;
-
-		values[j++] =
-			CStringGetTextDatum(YBCGetWaitEventComponent(sample->encoded_wait_event_code));
-		values[j++] =
-			CStringGetTextDatum(YBCGetWaitEventClass(sample->encoded_wait_event_code));
-		values[j++] =
-			CStringGetTextDatum(pgstat_get_wait_event(sample->encoded_wait_event_code));
-
-		uchar_to_uuid(sample->top_level_node_id, &top_level_node_id);
-		values[j++] = UUIDPGetDatum(&top_level_node_id);
-
-		values[j++] = UInt64GetDatum(metadata->qp.query_id);
-		values[j++] = Int32GetDatum(metadata->pid);
-
-		if (metadata->addr_family == AF_INET || metadata->addr_family == AF_INET6)
-		{
-			char		client_node_ip[48];	/* 22 bytes for ipv4, 48 for ipv6 */
-			client_ip_to_string(metadata->client_addr, metadata->client_port,
-								metadata->addr_family, client_node_ip);
-			values[j++] = CStringGetTextDatum(client_node_ip);
-		}
-		else
-		{
-			/*
-			 * internal operations such as flushes and compactions are not
-			 * tied to any client and they might have the addr_family as
-			 * AF_UNSPEC
-			 */
-			Assert(metadata->addr_family == AF_UNIX || metadata->addr_family == AF_UNSPEC);
-			nulls[j++] = true;
-		}
-
-		if (sample->aux_info[0] == '\0')
-			nulls[j++] = true;
-		else if (YBCGetWaitEventAuxKind(sample->encoded_wait_event_code) ==
-				 YB_ASH_AUX_PGGATE_RPC)
-		{
-			char	   *end;
-			unsigned long rpc = strtoul(sample->aux_info, &end, 10);
-			const char *name = *end == '\0' ? YBCGetPggateRPCName(rpc) : "";
-
-			/* Report the stored value if it does not name an RPC. */
-			values[j++] = CStringGetTextDatum(name[0] != '\0' ? name : sample->aux_info);
-		}
-		else
-			/* A relation OID and a tablet id/table id are both reported as stored. */
-			values[j++] = CStringGetTextDatum(sample->aux_info);
-
-		values[j++] = Float4GetDatum(sample->sample_weight);
-
-		if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V2)
-			values[j++] =
-				CStringGetTextDatum(pgstat_get_wait_event_type(sample->encoded_wait_event_code));
-
-		if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V3)
-			values[j++] = ObjectIdGetDatum(metadata->database_id);
-
-		if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V4)
-			values[j++] =
-				UInt32GetDatum(YBCAshNormalizeComponentForTServerEvents(sample->encoded_wait_event_code, true));
-
-		if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V5)
-			values[j++] = Int64GetDatum(metadata->pss_mem_bytes);
-
-		if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V6)
-			values[j++] = ObjectIdGetDatum(metadata->user_id);
-
-		if (ncols >= ACTIVE_SESSION_HISTORY_COLS_V7)
-			values[j++] = UInt64GetDatum(metadata->qp.plan_id);
-
-		tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
-
-		SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
-	}
+	YbAshAcquireBufferLock(false /* exclusive */ );
+	GetAshIndexesFromInput(fcinfo, &start_index, &end_index);
+	if (end_index == -1)
+		end_pos = 0;
 	else
-		SRF_RETURN_DONE(funcctx);
+		end_pos = (yb_ash->total_written -
+				   (yb_ash->index - end_index + yb_ash->max_entries) %
+				   yb_ash->max_entries);
+	pos = end_pos - YbAshNumSamplesInRange(start_index, end_index);
+	YbAshReleaseBufferLock();
+
+	while (pos < end_pos)
+	{
+		uint64		oldest_pos;
+		int			num_samples;
+		int			slot;
+		int			first_part;
+		int			i;
+
+		YbAshAcquireBufferLock(false /* exclusive */ );
+		oldest_pos = (yb_ash->total_written > yb_ash->max_entries ?
+					  yb_ash->total_written - yb_ash->max_entries : 0);
+		if (pos < oldest_pos)
+			pos = oldest_pos;
+		num_samples = pos < end_pos ? Min(batch_size, end_pos - pos) : 0;
+		slot = pos % yb_ash->max_entries;
+		first_part = Min(num_samples, yb_ash->max_entries - slot);
+		memcpy(batch, &yb_ash->circular_buffer[slot],
+			   first_part * sizeof(YbcAshSample));
+		memcpy(batch + first_part, yb_ash->circular_buffer,
+			   (num_samples - first_part) * sizeof(YbcAshSample));
+		YbAshReleaseBufferLock();
+
+		oldcontext = MemoryContextSwitchTo(batch_context);
+		for (i = 0; i < num_samples; ++i)
+			YbAshPutSampleTuple(rsinfo, &batch[i], ncols);
+		MemoryContextSwitchTo(oldcontext);
+		MemoryContextReset(batch_context);
+
+		pos += num_samples;
+		CHECK_FOR_INTERRUPTS();
+		if (yb_test_ash_read_batch_delay_ms > 0 && pos < end_pos)
+			pg_usleep(yb_test_ash_read_batch_delay_ms * 1000L);
+	}
+
+	MemoryContextDelete(batch_context);
+	pfree(batch);
+
+	return (Datum) 0;
 }
 
 static void

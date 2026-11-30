@@ -6363,6 +6363,30 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_test_ash_read_batch_size", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("When > 0, the number of samples yb_active_session_history "
+						 "copies per buffer lock acquisition."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_test_ash_read_batch_size,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_test_ash_read_batch_delay_ms", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("When > 0, yb_active_session_history sleeps this many ms "
+						 "after each batch it copies."),
+			NULL,
+			GUC_NOT_IN_SAMPLE | GUC_UNIT_MS
+		},
+		&yb_test_ash_read_batch_delay_ms,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_toast_catcache_threshold", PGC_USERSET, CUSTOM_OPTIONS,
 			gettext_noop("Size threshold in bytes for a catcache tuple to be compressed."),
 			NULL

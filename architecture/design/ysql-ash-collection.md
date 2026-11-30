@@ -225,12 +225,21 @@ runs one sampling cycle (`YbAshCollectSamples`):
 
 No LWLock is held across the RPC, a `/proc` read or an `ereport`. A backend that needs
 `ProcArrayLock` exclusively therefore waits at most for step 2, and a view reader (the buffer lock,
-shared) at most for step 5; both are in-memory copies. In turn `yb_active_session_history()` holds
-the buffer lock only while it copies the samples it will return, and builds its rows from the copy.
-It returns one row per call, so a caller can stop early, for example a target-list call under a
-`LIMIT`, and keep its backend open; a lock held between calls would block step 5 until that backend
-exits. A fetch that fails or times out costs the cycle its TServer samples only: the PG samples
-are still stored. A cycle takes at most the fetch timeout plus its local work.
+shared) at most for step 5; both are in-memory copies. A fetch that fails or times out costs the
+cycle its TServer samples only: the PG samples are still stored. A cycle takes at most the fetch
+timeout plus its local work.
+
+`yb_active_session_history()`, behind the view, keeps the store's wait on readers short too. Under
+the buffer lock it fixes the range to return as absolute sample positions (`total_written` counts
+every sample stored; sample n is in slot `n % max_entries` until overwritten). It then copies the
+range in batches of 4096 samples (512 KiB), each under the lock, and builds each batch's rows into
+the result tuplestore after releasing it. The store therefore waits for at most one batch copy, and
+a reader's memory is one batch plus the tuplestore, which spills to disk beyond `work_mem`; a full
+ring, up to 1 GiB on large hosts, is never copied at once. The rows are built in one call, so no
+lock is held between calls even when a caller stops early, for example a target-list call under a
+`LIMIT`. Before each batch the reader skips positions the collector has overwritten since the range
+was fixed: the result stays oldest first without duplicates, may lack samples overwritten during
+the read, and does not include samples stored after the range was fixed.
 
 The PG sample array lives in a `YB ASH collector` memory context under `TopMemoryContext`. Its
 capacity is `min(yb_ash_sample_size, proc array capacity)`, since a cycle cannot select more procs

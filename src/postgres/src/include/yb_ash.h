@@ -57,6 +57,8 @@ extern int	yb_ash_circular_buffer_size;
 extern int	yb_ash_sampling_interval_ms;
 extern int	yb_ash_sample_size;
 extern int	yb_ash_tserver_fetch_timeout_ms;
+extern int	yb_test_ash_read_batch_size;
+extern int	yb_test_ash_read_batch_delay_ms;
 
 typedef bool (*YbAshTrackNestedQueries) (void);
 extern YbAshTrackNestedQueries yb_ash_track_nested_queries;
