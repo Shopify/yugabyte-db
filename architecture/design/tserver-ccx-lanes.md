@@ -641,7 +641,8 @@ each write. With lanes on, the state the write path updates per operation is sha
 batched, as below; the rest is listed with the reason, as the starting point for profiling on
 multi-L3 hardware. A new cross-lane write on the write path is a bug: shard it, or list it here with
 the reason. With lanes off none of this allocates anything: each sharded object checks one
-pointer, lane count or batch size and takes its unsharded path.
+pointer, lane count or batch size and takes its unsharded path. The ASH wait-state trackers are the
+exception: their hashed shards also serve lanes off, so they exist from when the tracker is built.
 
 **Mechanism.** `LaneSharded<T>` (`util/lanes.h`) holds one cache-line-aligned slot per lane plus a
 spare, sized by the lane count when its owner allocates it, which the owner does only in lane mode,

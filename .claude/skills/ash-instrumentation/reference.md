@@ -72,14 +72,14 @@ follows the same pattern:
 
 ## Collector — `src/yb/tserver/pg_client_service.cc`
 
-- `ActiveSessionHistory(req, resp, context)` (~2507): top-level sampler. Pulls RPC wait states via
+- `ActiveSessionHistory(req, resp, context)` (~2478): top-level sampler. Pulls RPC wait states via
   `GetRpcsWaitStates(...)` and non-RPC ones via `AddWaitStatesToResponse(<Tracker>(), ...)`.
-- `GetRpcsWaitStates(...)` (~2453): iterates connections through `messenger->DumpRunningRpcs`
+- `GetRpcsWaitStates(...)` (~2423): iterates connections through `messenger->DumpRunningRpcs`
   (like `DumpRpcCalls`) with `get_wait_state=true`.
-- `AddWaitStatesToResponse(tracker, ...)` (~2484): iterates `tracker.GetWaitStates()`, skips
+- `AddWaitStatesToResponse(tracker, ...)` (~2454): iterates `tracker.GetWaitStates()`, skips
   entries whose live `code()` is `kIdle` before `ToPB`. **A new tracker must get a call here to be
   sampled.**
-- `ShouldIgnoreCall(req, call)` (~2398): per-RPC filter applied by `PopulateWaitStates`/
+- `ShouldIgnoreCall(req, call)` (~2368): per-RPC filter applied by `PopulateWaitStates`/
   `GetRpcsWaitStates`. Drops calls with no wait state, `kIdle`, and — when
   `req.ignore_ash_and_perform_calls()` is set — methods `ActiveSessionHistory`, `AcquireAdvisoryLock`,
   and `Perform`. `Perform` has one allowlist carve-out: `kXCluster_WaitForSafeTime`. The real sampler

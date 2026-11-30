@@ -218,10 +218,25 @@ TEST(WaitStateTest, LaneShardSelection) {
   ASSERT_EQ(tracker.TEST_NumHashedSlots(), 3 * kPerThread);
   ASSERT_EQ(tracker.GetWaitStates().size(), wait_states.size());
 
-  // With lane mode off, a laned thread uses a hashed shard.
+  // With lane mode off, a laned thread uses a hashed shard, and entries already in lane shards
+  // are still listed.
   {
     TEST_SetLaneTopology lanes_off(LaneTopology{});
     ASSERT_FALSE(LaneModeActive());
+    std::unordered_multiset<WaitStateInfo*> expected;
+    for (const auto& wait_state : wait_states) {
+      expected.insert(wait_state.get());
+    }
+    ASSERT_EQ(Enumerate(tracker), expected);
+    RunInLane(0, [&] {
+      auto& wait_state = wait_states.emplace_back(NewWaitState());
+      auto& registration = registrations.emplace_back(tracker.Track(wait_state));
+      ASSERT_TRUE(tracker.TEST_HashedShardIndex(registration).has_value());
+    });
+    ASSERT_EQ(tracker.TEST_NumLaneSlots(), kLanes * kPerThread);
+    expected.insert(wait_states.back().get());
+    ASSERT_EQ(Enumerate(tracker), expected);
+
     WaitStateTracker unlaned_tracker(WaitStateTrackerMode::kSharded);
     RunInLane(0, [&] {
       auto registration = unlaned_tracker.Track(NewWaitState());

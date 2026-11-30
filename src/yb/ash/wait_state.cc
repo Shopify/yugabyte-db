@@ -792,8 +792,8 @@ WaitStateTracker::WaitStateTracker(WaitStateTrackerMode mode)
 WaitStateTracker::~WaitStateTracker() = default;
 
 WaitStateRegistration WaitStateTracker::Track(const WaitStateInfoPtr& wait_state) {
-  DCHECK(wait_state);
   if (!wait_state) {
+    LOG(DFATAL) << "Tracking a null wait state";
     return WaitStateRegistration();
   }
   auto& shard = impl_->SelectShard();
