@@ -39,3 +39,9 @@ ADD_YB_LIBRARY(yb_ash
 
 ADD_YB_TEST(wait_state-test)
 YB_TEST_TARGET_LINK_LIBRARIES(wait_state-test yb_ash)
+
+#######################################
+# wait_state-benchmark
+#######################################
+
+ADD_YB_BENCHMARK(wait_state-benchmark DEPS yb_ash)

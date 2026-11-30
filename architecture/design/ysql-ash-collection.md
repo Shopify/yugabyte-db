@@ -111,5 +111,7 @@ order, and `PgAshTest.UniqueRpcRequestId` checks uniqueness. They are a separate
 one hashed shard and no lane shards, and makes the shared-memory RPC request ids one increment of
 the shared counter per request (a block size of 1). Trackers read it when first used and the id
 allocator reads it once, so it takes effect at process start. It exists for a same-build A/B
-comparison of ASH tracking overhead on large hosts. Remove the switch once that comparison has
-been made.
+comparison of ASH tracking overhead on large hosts, together with `wait_state-benchmark`
+(`src/yb/ash/wait_state-benchmark.cc`), which sweeps producer threads over the sharded tracker,
+its legacy mode and a copy of the single-mutex tracker, with lanes off and on. Remove the switch
+once that comparison has been made.
