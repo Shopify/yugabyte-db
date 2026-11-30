@@ -13,8 +13,10 @@
 #include "yb/ash/wait_state.h"
 
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/yql/pgwrapper/libpq_test_base.h"
@@ -31,6 +33,83 @@ using RPCs = std::vector<ash::PggateRPC>;
 namespace {
 
 const auto kDatabaseName = "yugabyte"s;
+
+// Prefixes of the ASH collector's and the TServer handler's warnings.
+constexpr auto kFetchFailedLogPrefix = "ASH collector: TServer fetch failed";
+constexpr auto kCycleOverrunLogPrefix = "ASH collector: sampling cycle took";
+constexpr auto kIncompleteTServerReactorsLogPrefix =
+    "ASH collection: incomplete reactors: kTServer";
+
+// Counts the lines of a daemon's captured output, which includes its postgres output, that contain
+// each of a set of strings. A daemon has one listener at a time.
+class LogLineCounter : public ExternalDaemon::StringListener {
+ public:
+  LogLineCounter(ExternalDaemon* daemon, std::vector<std::string> patterns)
+      : daemon_(daemon), patterns_(std::move(patterns)), counts_(patterns_.size()) {
+    daemon_->SetLogListener(this);
+  }
+
+  ~LogLineCounter() {
+    Stop();
+  }
+
+  // Detaches from the daemon. The counts no longer change once it returns.
+  void Stop() {
+    if (daemon_) {
+      daemon_->RemoveLogListener(this);
+      daemon_ = nullptr;
+    }
+  }
+
+  size_t Count(size_t pattern_index) const {
+    return counts_[pattern_index].load();
+  }
+
+  void Handle(const GStringPiece& s) override {
+    for (size_t i = 0; i != patterns_.size(); ++i) {
+      if (s.find(patterns_[i]) != GStringPiece::npos) {
+        counts_[i].fetch_add(1);
+      }
+    }
+  }
+
+ private:
+  ExternalDaemon* daemon_;
+  const std::vector<std::string> patterns_;
+  std::vector<std::atomic<size_t>> counts_;
+};
+
+// The ASH rows of one sampling cycle.
+struct AshCycle {
+  int64_t sample_time_ms;
+  int64_t tserver_rows;
+  int64_t pid_rows;  // rows of the pid FetchAshCycles was asked about
+};
+
+std::string AshCyclesToString(const std::vector<AshCycle>& cycles) {
+  std::string result;
+  for (const auto& cycle : cycles) {
+    result += Format(
+        "{ $0: tserver $1, pid $2 } ", cycle.sample_time_ms, cycle.tserver_rows, cycle.pid_rows);
+  }
+  return result;
+}
+
+// Gaps between consecutive cycles that have rows of the pid, oldest first.
+std::vector<int64_t> PidCycleGapsMs(const std::vector<AshCycle>& cycles) {
+  std::vector<int64_t> gaps;
+  std::optional<int64_t> previous;
+  for (const auto& cycle : cycles) {
+    if (cycle.pid_rows == 0) {
+      continue;
+    }
+    if (previous) {
+      gaps.push_back(cycle.sample_time_ms - *previous);
+    }
+    previous = cycle.sample_time_ms;
+  }
+  return gaps;
+}
 
 // Convert list of rpcs to csv
 std::string ConvertToCSV(const RPCs& rpcs) {
@@ -86,6 +165,75 @@ class PgAshTest : public LibPqTestBase {
     thread_holder_.Stop();
 
     return Status::OK();
+  }
+
+  // Starts a session that sleeps in pg_sleep, which is not an idle wait, so every sampling cycle
+  // has a YSQL sample of it. Returns its pid. CancelBackend ends it.
+  Result<int32_t> StartSleepingSession() {
+    auto conn = std::make_shared<PGConn>(VERIFY_RESULT(Connect()));
+    const auto pid = VERIFY_RESULT(conn->FetchRow<int32_t>("SELECT pg_backend_pid()"));
+    thread_holder_.AddThreadFunctor([conn] {
+      // Fails when cancelled.
+      WARN_NOT_OK(ResultToStatus(conn->Fetch("SELECT pg_sleep(3600)")), "pg_sleep ended");
+    });
+    return pid;
+  }
+
+  Status CancelBackend(int32_t pid) {
+    auto conn = VERIFY_RESULT(Connect());
+    return ResultToStatus(conn.FetchRow<bool>(Format("SELECT pg_cancel_backend($0)", pid)));
+  }
+
+  // Inserts rows into a new table from num_sessions sessions until thread_holder_ stops.
+  Status StartWriteWorkload(const std::string& table, int num_sessions) {
+    RETURN_NOT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", table));
+    for (int session = 0; session != num_sessions; ++session) {
+      thread_holder_.AddThreadFunctor(
+          [this, table, session, num_sessions, &stop = thread_holder_.stop_flag()] {
+        auto conn = ASSERT_RESULT(Connect());
+        for (int key = session; !stop; key += num_sessions) {
+          ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, $1)", table, key));
+        }
+      });
+    }
+    return Status::OK();
+  }
+
+  // Milliseconds since the epoch, on the clock that stamps sample_time.
+  Result<int64_t> NowMs() {
+    return conn_->FetchRow<int64_t>(
+        "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint");
+  }
+
+  // The sampling cycles after since_ms, oldest first.
+  Result<std::vector<AshCycle>> FetchAshCycles(int32_t pid, int64_t since_ms) {
+    const auto rows = VERIFY_RESULT((conn_->FetchRows<int64_t, int64_t, int64_t>(Format(
+        "SELECT (extract(epoch FROM sample_time) * 1000)::bigint AS t, "
+        "COUNT(*) FILTER (WHERE wait_event_component = 'TServer'), "
+        "COUNT(*) FILTER (WHERE pid = $0) "
+        "FROM yb_active_session_history WHERE sample_time > to_timestamp($1 / 1000.0) "
+        "GROUP BY t ORDER BY t", pid, since_ms))));
+    std::vector<AshCycle> cycles;
+    for (const auto& [sample_time_ms, tserver_rows, pid_rows] : rows) {
+      cycles.push_back({sample_time_ms, tserver_rows, pid_rows});
+    }
+    return cycles;
+  }
+
+  // Waits until num_cycles cycles after since_ms have rows of pid.
+  Status WaitForPidCycles(int32_t pid, int64_t since_ms, size_t num_cycles, MonoDelta timeout) {
+    return WaitFor([this, pid, since_ms, num_cycles]() -> Result<bool> {
+      const auto cycles = VERIFY_RESULT(FetchAshCycles(pid, since_ms));
+      return static_cast<size_t>(std::count_if(
+          cycles.begin(), cycles.end(), [](const auto& cycle) { return cycle.pid_rows > 0; }))
+          >= num_cycles;
+    }, timeout, Format("$0 sampling cycles with rows of pid $1", num_cycles, pid));
+  }
+
+  Result<std::string> CollectorWaitEvent() {
+    return conn_->FetchRow<std::string>(
+        "SELECT COALESCE(wait_event, '') FROM pg_stat_activity "
+        "WHERE application_name = 'yb_ash collector'");
   }
 
   Status StopAshSampling() {
@@ -183,6 +331,41 @@ class PgAshWritePipeliningTest : public PgAshTest {
     options->extra_tserver_flags.push_back(Format(
         "--TEST_delay_update_consensus_requests_ms=$0", 2 * kTimeMultiplier * kSamplingIntervalMs));
   }
+};
+
+// The fetch timeout is a startup flag. It reaches postgres through the FLAGS_* environment and the
+// generated postgres config at postmaster start, a different path from the runtime change that
+// FetchTimeoutRuntimeChange covers.
+class PgAshSlowReactorWalkTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(
+        Format("--ysql_yb_ash_tserver_fetch_timeout_ms=$0", ToMilliseconds(kFetchTimeout)));
+  }
+
+ protected:
+  const std::chrono::milliseconds kFetchTimeout = 1000ms * kTimeMultiplier;
+  const std::chrono::milliseconds kWalkDelay = 3 * kFetchTimeout;
+};
+
+// Every ActiveSessionHistory call sleeps before collecting, longer than a fetch takes before the
+// timeout is changed and shorter than the default timeout.
+class PgAshSlowFetchHandlerTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_ash_active_session_history_delay_ms=$0", ToMilliseconds(kHandlerDelay)));
+    // Slow replication keeps a write's inbound Write or UpdateConsensus call in flight on every
+    // tablet server for most of the write, so that a fetch that succeeds has TServer samples.
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_delay_update_consensus_requests_ms=$0", 2 * kTimeMultiplier * kSamplingIntervalMs));
+  }
+
+ protected:
+  static constexpr auto kHandlerDelay = 3000ms;
+  static constexpr auto kDefaultFetchTimeout = 5000ms;
 };
 
 class YbAshV2Test : public PgAshSingleNode {
@@ -845,6 +1028,8 @@ TEST_F(PgAshSingleNode, CheckWaitEventsDescription) {
       "OnCpu_Active",
       "QueryDiagnosticsMain",
       "YbAshMain",
+      "YbAshMemoryRead",
+      "YbAshTServerFetch",
       "YBParallelScanEmpty",
       "YBTxnConflictBackoff",
       "CopyCommandStreamRead",
@@ -1861,6 +2046,187 @@ TEST_F_EX(PgAshTest, WritePipeliningWaitAttributedToStatement, PgAshWritePipelin
   ASSERT_GT(drained, 0) << "No attributed YBClient_WaitingForPipelinedWrites samples; the commit "
                         << "was not deferred behind the async writes, or the drain is not "
                         << "instrumented.";
+}
+
+// A fetch that times out costs the cycle its TServer samples only: the PG samples are still
+// stored, the cycle takes about the fetch timeout, and no lock the view needs is held across the
+// fetch. Also the positive control for the fetch-failure warning that
+// SlowReactorWalkBoundedByDeadline asserts is absent.
+TEST_F(PgAshTest, SlowTServerFetchKeepsPgSamples) {
+  const std::chrono::milliseconds kFetchTimeout = 1000ms * kTimeMultiplier;
+  const std::chrono::milliseconds kHandlerDelay = 3 * kFetchTimeout;
+  const std::chrono::milliseconds kSlack = 500ms * kTimeMultiplier;
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ash_active_session_history_delay_ms", "0"),
+                "reset handler delay");
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+
+  // A few healthy cycles first, so that the window below starts after startup.
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  // The fetch-failure warning logs the first failure, then at most once a minute, so the listener
+  // is attached before the fault starts.
+  LogLineCounter log_lines(pg_ts, {kFetchFailedLogPrefix, kCycleOverrunLogPrefix});
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_ash_tserver_fetch_timeout_ms", AsString(ToMilliseconds(kFetchTimeout))));
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "TEST_ash_active_session_history_delay_ms", AsString(ToMilliseconds(kHandlerDelay))));
+
+  ASSERT_OK(WaitFor([&log_lines] { return log_lines.Count(0) > 0; },
+                    10 * kHandlerDelay, "fetch-failure warning"));
+  const auto fault_ms = ASSERT_RESULT(NowMs());
+
+  // While the collector waits for the fetch, the view reads the buffer without waiting.
+  for (int i = 0; i != 10; ++i) {
+    ASSERT_OK(WaitFor([this]() -> Result<bool> {
+      return VERIFY_RESULT(CollectorWaitEvent()) == "YbAshTServerFetch";
+    }, 10 * kHandlerDelay, "collector in YbAshTServerFetch"));
+    const auto read_start = MonoTime::Now();
+    ASSERT_OK(ResultToStatus(
+        conn_->FetchRow<PGUint64>("SELECT COUNT(*) FROM yb_active_session_history")));
+    const auto read_time = MonoTime::Now() - read_start;
+    LOG(INFO) << "View read during the fetch took " << read_time;
+    ASSERT_LT(read_time, MonoDelta(kFetchTimeout / 5));
+  }
+
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, fault_ms, 5, 10 * kHandlerDelay));
+  const auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, fault_ms));
+  LOG(INFO) << "Cycles with failing fetches: " << AshCyclesToString(cycles);
+  for (const auto& cycle : cycles) {
+    ASSERT_EQ(cycle.tserver_rows, 0) << AshCyclesToString(cycles);
+  }
+  const auto gaps = PidCycleGapsMs(cycles);
+  ASSERT_GE(gaps.size(), 4U) << AshCyclesToString(cycles);
+  for (auto gap : gaps) {
+    ASSERT_GE(gap, ToMilliseconds(kFetchTimeout)) << AshCyclesToString(cycles);
+    ASSERT_LT(gap, ToMilliseconds(kFetchTimeout + kSamplingIntervalMs * 1ms + kSlack))
+        << AshCyclesToString(cycles);
+  }
+
+  log_lines.Stop();
+  LOG(INFO) << "Fetch-failure warnings: " << log_lines.Count(0)
+            << ", cycle overrun warnings: " << log_lines.Count(1);
+}
+
+// When every reactor is late, the TServer handler returns what it has before the collector's fetch
+// times out. The walk waits until the client deadline minus its margin, min(500ms, 10%) = 100ms of
+// a 1s fetch timeout, so this drives the margin path of AshCollectionDeadline to expiry.
+TEST_F_EX(PgAshTest, SlowReactorWalkBoundedByDeadline, PgAshSlowReactorWalkTest) {
+  const std::chrono::milliseconds kSlack = 500ms * kTimeMultiplier;
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ash_reactor_walk_delay_ms", "0"),
+                "reset walk delay");
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  ASSERT_OK(StartWriteWorkload("t", 2));
+
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  // Both lines are rate-limited and log the first occurrence, so the listener is attached before
+  // the walk delay starts. It is removed before the cluster shuts down, when the closed CQL
+  // messenger's walk also logs an incomplete-reactors line.
+  LogLineCounter log_lines(pg_ts, {kIncompleteTServerReactorsLogPrefix, kFetchFailedLogPrefix});
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "TEST_ash_reactor_walk_delay_ms", AsString(ToMilliseconds(kWalkDelay))));
+  const auto fault_ms = ASSERT_RESULT(NowMs());
+
+  const auto kCycle = kFetchTimeout + kSamplingIntervalMs * 1ms;
+  SleepFor(10 * kCycle);
+  log_lines.Stop();
+
+  const auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, fault_ms));
+  LOG(INFO) << "Cycles with slow reactor walks: " << AshCyclesToString(cycles);
+  int64_t tserver_rows = 0;
+  for (const auto& cycle : cycles) {
+    tserver_rows += cycle.tserver_rows;
+  }
+  // Only tracker entries can be sampled while every reactor is late, so this is not a gate.
+  LOG(INFO) << "TServer rows: " << tserver_rows;
+
+  // A handler that waited for the late reactors would make every fetch time out.
+  ASSERT_EQ(log_lines.Count(1), 0) << "a fetch failed";
+  ASSERT_GT(log_lines.Count(0), 0) << "the reactor walks were not late";
+  const auto gaps = PidCycleGapsMs(cycles);
+  ASSERT_GE(gaps.size(), 5U) << AshCyclesToString(cycles);
+  for (auto gap : gaps) {
+    ASSERT_LT(gap, ToMilliseconds(kCycle + kSlack)) << AshCyclesToString(cycles);
+  }
+}
+
+// A runtime change of ysql_yb_ash_tserver_fetch_timeout_ms reaches the collector's fetch: with a
+// handler that takes 3s, the default 5s timeout lets fetches succeed and cycles take about 3s; at
+// 1s the fetches time out, so new cycles have no TServer rows and take about 1s.
+TEST_F_EX(PgAshTest, FetchTimeoutRuntimeChange, PgAshSlowFetchHandlerTest) {
+  constexpr auto kNewFetchTimeout = 1000ms;
+  const std::chrono::milliseconds kSlack = 500ms * kTimeMultiplier;
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ash_active_session_history_delay_ms", "0"),
+                "reset handler delay");
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  ASSERT_OK(StartWriteWorkload("t", 2));
+
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 4, 10 * kDefaultFetchTimeout));
+  auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, start_ms));
+  LOG(INFO) << "Cycles with the default timeout: " << AshCyclesToString(cycles);
+  int64_t tserver_rows = 0;
+  for (const auto& cycle : cycles) {
+    tserver_rows += cycle.tserver_rows;
+  }
+  ASSERT_GT(tserver_rows, 0) << AshCyclesToString(cycles);
+  auto gaps = PidCycleGapsMs(cycles);
+  ASSERT_GE(gaps.size(), 3U);
+  for (auto gap : gaps) {
+    ASSERT_GE(gap, ToMilliseconds(kHandlerDelay)) << AshCyclesToString(cycles);
+    ASSERT_LT(gap, ToMilliseconds(kDefaultFetchTimeout)) << AshCyclesToString(cycles);
+  }
+
+  const auto change_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_ash_tserver_fetch_timeout_ms", AsString(ToMilliseconds(kNewFetchTimeout))));
+
+  // The last four cycles have no TServer rows and are about 1s apart.
+  const auto max_gap_ms = ToMilliseconds(kNewFetchTimeout + kSamplingIntervalMs * 1ms + kSlack);
+  const auto status = WaitFor([&]() -> Result<bool> {
+    cycles = VERIFY_RESULT(FetchAshCycles(sleeper_pid, change_ms));
+    std::vector<AshCycle> pid_cycles;
+    for (const auto& cycle : cycles) {
+      if (cycle.pid_rows > 0) {
+        pid_cycles.push_back(cycle);
+      }
+    }
+    if (pid_cycles.size() < 4) {
+      return false;
+    }
+    for (auto i = pid_cycles.size() - 4; i != pid_cycles.size(); ++i) {
+      if (pid_cycles[i].tserver_rows != 0) {
+        return false;
+      }
+      if (i + 1 != pid_cycles.size()) {
+        const auto gap = pid_cycles[i + 1].sample_time_ms - pid_cycles[i].sample_time_ms;
+        if (gap < ToMilliseconds(kNewFetchTimeout) || gap >= max_gap_ms) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, 10 * kDefaultFetchTimeout, "cycles with the new timeout");
+  LOG(INFO) << "Cycles after the change: " << AshCyclesToString(cycles);
+  ASSERT_OK(status);
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_ash_tserver_fetch_timeout_ms")),
+            "1s");
 }
 
 } // namespace yb::pgwrapper

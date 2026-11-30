@@ -72,11 +72,16 @@ follows the same pattern:
 
 ## Collector — `src/yb/tserver/pg_client_service.cc`
 
-Design: `architecture/design/ysql-ash-collection.md`, "TServer collection".
+Design: `architecture/design/ysql-ash-collection.md`, "TServer collection" and "PG collector".
 
+- The caller is the PG collector (`YbAshCollectSamples` in `yb_ash.c`), through
+  `YBCFetchTServerAshSamples` in `ybc_pggate.cc`, with an RPC timeout of
+  `ysql_yb_ash_tserver_fetch_timeout_ms` (`kPg` flag and SIGHUP GUC). It holds no lock during the
+  fetch and stores PG samples even when the fetch fails.
 - `ActiveSessionHistory(req, resp, context)`: top-level sampler. Computes one collection deadline
-  (`AshCollectionDeadline`), then pulls RPC wait states via `GetRpcsWaitStates(...)` and non-RPC ones
-  via `AddWaitStatesToResponse(<Tracker>(), ...)`.
+  (`AshCollectionDeadline`: the client deadline minus a margin, or the fetch timeout flag when the
+  caller sets none), then pulls RPC wait states via `GetRpcsWaitStates(...)` and non-RPC ones via
+  `AddWaitStatesToResponse(<Tracker>(), ...)`.
 - `GetRpcsWaitStates(...)`: visits every reactor's server-connection calls in parallel with
   `Messenger::VisitInboundCallsOnAllReactors`, then local calls with `Messenger::VisitLocalCalls`.
   On the reactor, `CollectCallWaitState` skips calls with no wait state, checks `ShouldIgnoreCall`

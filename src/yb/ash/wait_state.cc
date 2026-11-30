@@ -27,6 +27,7 @@
 
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/format.h"
 #include "yb/util/lanes.h"
 #include "yb/util/size_literals.h"
@@ -48,6 +49,12 @@ DEPRECATE_FLAG(int32, ysql_yb_ash_sampling_interval, "2024_03");
 
 DEFINE_RUNTIME_PG_FLAG(int32, yb_ash_sample_size, 500,
     "Number of samples captured from each component per sampling event");
+
+DEFINE_RUNTIME_PG_FLAG(int32, yb_ash_tserver_fetch_timeout_ms, 5000,
+    "Timeout (in milliseconds) of the ASH collector's fetch of TServer samples. A cycle whose "
+    "fetch fails or times out stores no TServer samples, but still stores its YSQL samples. "
+    "Also bounds how long the TServer waits for its reactors when a caller sets no deadline.");
+DEFINE_validator(ysql_yb_ash_tserver_fetch_timeout_ms, FLAG_GT_VALUE_VALIDATOR(0));
 
 DEFINE_NON_RUNTIME_bool(ash_use_legacy_wait_state_tracker, false,
     "Diagnostic for comparing ASH tracking overhead within one build: every ASH wait state tracker "
@@ -188,7 +195,7 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kWriteSysCatalogSnapshotToDisk:
       return "Writing initial sys catalog snapshot during initdb.";
     case WaitStateCode::kDumpRunningRpc_WaitOnReactor:
-      return "DumpRunningRpcs is waiting on reactor threads.";
+      return "Waiting on reactor threads to list in-flight RPCs.";
     case WaitStateCode::kConflictResolution_ResolveConflicts:
       return "A read/write rpc is waiting to identify conflicting transactions.";
     case WaitStateCode::kConflictResolution_WaitOnConflictingTxns:

@@ -6352,6 +6352,17 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_ash_tserver_fetch_timeout_ms", PGC_SIGHUP, STATS_MONITORING,
+			gettext_noop("Timeout (in milliseconds) of the ASH collector's fetch of TServer samples"),
+			NULL,
+			GUC_UNIT_MS
+		},
+		&yb_ash_tserver_fetch_timeout_ms,
+		5000, 1, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_toast_catcache_threshold", PGC_USERSET, CUSTOM_OPTIONS,
 			gettext_noop("Size threshold in bytes for a catcache tuple to be compressed."),
 			NULL

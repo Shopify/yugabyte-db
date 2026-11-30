@@ -2716,8 +2716,9 @@ Result<tserver::PgYCQLStatementStatsResponsePB> PgApiImpl::YCQLStatementStats() 
   return pg_client_.YCQLStatementStats();
 }
 
-Result<tserver::PgActiveSessionHistoryResponsePB> PgApiImpl::ActiveSessionHistory() {
-  return pg_client_.ActiveSessionHistory();
+Result<tserver::PgActiveSessionHistoryResponsePB> PgApiImpl::ActiveSessionHistory(
+    CoarseTimePoint deadline) {
+  return pg_client_.ActiveSessionHistory(deadline);
 }
 
 Result<tserver::PgTabletsMetadataResponsePB> PgApiImpl::TabletsMetadata(bool local_only) {

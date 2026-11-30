@@ -96,6 +96,7 @@ extern void ProcArraySetReplicationSlotXmin(TransactionId xmin,
 extern void ProcArrayGetReplicationSlotXmin(TransactionId *xmin,
 											TransactionId *catalog_xmin);
 
-extern void YbStorePgAshSamples(TimestampTz sample_time);
+extern int	YbSelectPgAshSamples(int *samples_considered);
+extern int	YbProcArrayMaxProcs(void);
 
 #endif							/* PROCARRAY_H */

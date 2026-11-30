@@ -584,6 +584,9 @@ pgstat_get_wait_ipc(WaitEventIPC w)
 		case WAIT_EVENT_YB_PARALLEL_SCAN_EMPTY:
 			event_name = "YBParallelScanEmpty";
 			break;
+		case WAIT_EVENT_YB_ASH_TSERVER_FETCH:
+			event_name = "YbAshTServerFetch";
+			break;
 		case WAIT_EVENT_YB_IPC_END:
 			Assert(false);		/* should not be used to instrument */
 			break;
@@ -884,6 +887,9 @@ pgstat_get_wait_io(WaitEventIO w)
 		case WAIT_EVENT_YB_COPY_COMMAND_STREAM_WRITE:
 			event_name = "CopyCommandStreamWrite";
 			break;
+		case WAIT_EVENT_YB_ASH_MEMORY_READ:
+			event_name = "YbAshMemoryRead";
+			break;
 		case WAIT_EVENT_YB_IO_END:
 			Assert(false);		/* should not be used to instrument */
 			break;
@@ -1008,6 +1014,9 @@ yb_get_wait_ipc_desc(WaitEventIPC w)
 		case WAIT_EVENT_YB_PARALLEL_SCAN_EMPTY:
 			desc = "A YSQL backend is waiting on an empty queue while fetching parallel range keys.";
 			break;
+		case WAIT_EVENT_YB_ASH_TSERVER_FETCH:
+			desc = "The YB ASH collector is fetching TServer samples.";
+			break;
 		case WAIT_EVENT_BACKEND_TERMINATION:
 		case WAIT_EVENT_BGWORKER_SHUTDOWN:
 		case WAIT_EVENT_BGWORKER_STARTUP:
@@ -1105,6 +1114,9 @@ yb_get_wait_io_desc(WaitEventIO w)
 			break;
 		case WAIT_EVENT_YB_COPY_COMMAND_STREAM_WRITE:
 			desc = "A YSQL backend is waiting for a write to a file or program during COPY.";
+			break;
+		case WAIT_EVENT_YB_ASH_MEMORY_READ:
+			desc = "The YB ASH collector is reading backend memory usage.";
 			break;
 		case WAIT_EVENT_BUFFILE_READ:
 		case WAIT_EVENT_BUFFILE_WRITE:

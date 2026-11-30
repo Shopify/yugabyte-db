@@ -389,12 +389,24 @@ void AshCopyTServerSample(
 }
 
 void AshCopyTServerSamples(
-    YbcAshGetNextCircularBufferSlot get_cb_slot_fn, const tserver::WaitStatesPB& samples,
-    uint64_t sample_time) {
+    const tserver::WaitStatesPB& samples, uint64_t sample_time,
+    std::vector<YbcAshSample>* dest) {
   for (const auto& sample : samples.wait_states()) {
-    AshCopyTServerSample(get_cb_slot_fn(), samples.component(), sample, sample_time,
+    AshCopyTServerSample(&dest->emplace_back(), samples.component(), sample, sample_time,
         samples.sample_weight());
   }
+}
+
+// State of the ASH collector's fetch. The samples wait there to be copied into the circular
+// buffer; there are at most the request's sample size per component.
+struct AshFetchState {
+  std::vector<YbcAshSample> samples;
+  std::string error_message;
+};
+
+AshFetchState& AshFetch() {
+  static auto* state = new AshFetchState();
+  return *state;
 }
 
 std::string HumanReadableTableType(yb::TableType table_type) {
@@ -2955,19 +2967,34 @@ YbcStatus YBCYcqlStatementStats(YbcYCQLStatementStats** stats, size_t* num_stats
   return YBCStatusOK();
 }
 
-void YBCStoreTServerAshSamples(
-    YbcAshAcquireBufferLock acquire_cb_lock_fn, YbcAshGetNextCircularBufferSlot get_cb_slot_fn,
-    uint64_t sample_time) {
-  const auto result = pgapi->ActiveSessionHistory();
-  // This lock is released inside YbAshMain after copying PG samples
-  acquire_cb_lock_fn(true /* exclusive */);
+YbcAshFetchResult YBCFetchTServerAshSamples(
+    uint64_t sample_time, int timeout_ms, const char** error_message) {
+  auto& fetch = AshFetch();
+  fetch.samples.clear();
+  fetch.error_message.clear();
+  // The failure is returned rather than raised or logged here: an error would restart the
+  // collector, and the collector rate-limits the warning.
+  const auto result = pgapi->ActiveSessionHistory(CoarseMonoClock::now() + timeout_ms * 1ms);
   if (!result.ok()) {
-    // We don't return error status to avoid a restart loop of the ASH collector
-    LOG(WARNING) << result.status();
-  } else {
-    AshCopyTServerSamples(get_cb_slot_fn, result->tserver_wait_states(), sample_time);
-    AshCopyTServerSamples(get_cb_slot_fn, result->cql_wait_states(), sample_time);
+    fetch.error_message = result.status().ToString();
+    *error_message = fetch.error_message.c_str();
+    return result.status().IsTimedOut() ? YB_ASH_FETCH_TIMED_OUT : YB_ASH_FETCH_FAILED;
   }
+  *error_message = fetch.error_message.c_str();
+  fetch.samples.reserve(
+      result->tserver_wait_states().wait_states_size() +
+      result->cql_wait_states().wait_states_size());
+  AshCopyTServerSamples(result->tserver_wait_states(), sample_time, &fetch.samples);
+  AshCopyTServerSamples(result->cql_wait_states(), sample_time, &fetch.samples);
+  return YB_ASH_FETCH_OK;
+}
+
+void YBCCopyFetchedTServerAshSamples(YbcAshGetNextCircularBufferSlot get_cb_slot_fn) {
+  auto& samples = AshFetch().samples;
+  for (const auto& sample : samples) {
+    *get_cb_slot_fn() = sample;
+  }
+  samples.clear();
 }
 
 YbcStatus YBCPgInitVirtualWalForCDC(

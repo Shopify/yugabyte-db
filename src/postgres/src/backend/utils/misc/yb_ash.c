@@ -51,6 +51,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/util/ybc_util.h"
@@ -78,6 +79,7 @@ bool		yb_enable_ash;
 int			yb_ash_circular_buffer_size;
 int			yb_ash_sampling_interval_ms;
 int			yb_ash_sample_size;
+int			yb_ash_tserver_fetch_timeout_ms;
 
 /* Saved hook values in case of unload */
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
@@ -94,6 +96,11 @@ typedef struct YbAsh
 	LWLock		lock;			/* Protects the circular buffer */
 	int			index;			/* Index to insert new buffer entry */
 	int			max_entries;	/* Maximum # of entries in the buffer */
+	/* Collector progress, written only by the collector */
+	pg_atomic_uint64 cycles;	/* Sampling cycles completed */
+	pg_atomic_uint64 fetch_failures;	/* TServer fetches that failed,
+										 * including timeouts */
+	pg_atomic_uint64 fetch_timeouts;	/* TServer fetches that timed out */
 	YbcAshSample circular_buffer[FLEXIBLE_ARRAY_MEMBER];
 } YbAsh;
 
@@ -111,6 +118,20 @@ static int	nested_level = 0;
 static bool pop_qp_pair_before_push = false;
 static YbcAshQueryPlanPair qp_pair_to_be_popped_before_push =
 	{YB_ASH_INVALID_QUERY_ID, YB_ASH_DEFAULT_PLAN_ID};
+
+/*
+ * The collector's PG samples of the current cycle. They are selected under
+ * ProcArrayLock, completed with no lock held, then copied into the circular
+ * buffer. One cycle selects at most min(yb_ash_sample_size, proc array
+ * capacity) samples, which is the array's capacity.
+ */
+static MemoryContext yb_ash_collector_context = NULL;
+static YbcAshSample *yb_ash_pg_samples = NULL;
+static int	yb_ash_pg_samples_capacity = 0;
+
+/* When the collector last logged each warning; 0 means never. */
+static TimestampTz yb_ash_last_overrun_warning = 0;
+static TimestampTz yb_ash_last_fetch_warning = 0;
 
 /*
  * Coordinate query_id tracking between exec_parse_message and the
@@ -196,11 +217,20 @@ static void yb_ash_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 static void yb_ash_post_parse_analyze(ParseState *pstate, Query *query,
 									  JumbleState *jstate);
 
-static void YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
-									int samples_considered);
+static void YbAshCollectSamples(void);
+static void YbAshResizePgSamples(void);
+static void YbAshLogCycleWarnings(YbcAshFetchResult fetch_result,
+								  const char *fetch_error,
+								  TimestampTz sample_time,
+								  TimestampTz snapshot_end,
+								  TimestampTz memory_end,
+								  TimestampTz fetch_end,
+								  TimestampTz store_end);
 static YbcWaitEventInfo YbGetWaitEventInfo(const PGPROC *proc);
-static void copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index);
-static void copy_non_pgproc_sample_fields(TimestampTz sample_time, int index);
+static void copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info,
+									  YbcAshSample *sample);
+static void copy_non_pgproc_sample_fields(TimestampTz sample_time, YbcAshSample *sample);
+static void YbAshFillSampleWeight(int samples_considered);
 static void YbAshIncrementCircularBufferIndex(void);
 static YbcAshSample *YbAshGetNextCircularBufferSlot(void);
 
@@ -388,6 +418,9 @@ YbAshShmemInit(void)
 		LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
 		yb_ash->index = 0;
 		yb_ash->max_entries = yb_ash_cb_max_entries();
+		pg_atomic_init_u64(&yb_ash->cycles, 0);
+		pg_atomic_init_u64(&yb_ash->fetch_failures, 0);
+		pg_atomic_init_u64(&yb_ash->fetch_timeouts, 0);
 	}
 }
 
@@ -992,7 +1025,6 @@ YbAshMain(Datum main_arg)
 
 	while (true)
 	{
-		TimestampTz sample_time;
 		int			rc;
 
 		/* Wait necessary amount of time */
@@ -1004,26 +1036,160 @@ YbAshMain(Datum main_arg)
 		if (rc & WL_POSTMASTER_DEATH)
 			proc_exit(1);
 
+		/* Picks up GUC changes, including the fetch timeout, after a SIGHUP */
 		HandleMainLoopInterrupts();
 
 		if (yb_enable_ash && yb_ash_sample_size > 0)
-		{
-			sample_time = GetCurrentTimestamp();
-
-			/*
-			 * The circular buffer lock is acquired in exclusive mode inside
-			 * YBCStoreTServerAshSamples after getting the ASH samples from
-			 * tserver and just before copying it into the buffer. The lock
-			 * is released after we copy the PG samples.
-			 */
-			YBCStoreTServerAshSamples(&YbAshAcquireBufferLock,
-									  &YbAshGetNextCircularBufferSlot,
-									  sample_time);
-			YbStorePgAshSamples(sample_time);
-			YbAshReleaseBufferLock();
-		}
+			YbAshCollectSamples();
 	}
 	proc_exit(0);
+}
+
+/*
+ * One sampling cycle. No LWLock is held across the TServer RPC, the /proc
+ * reads or an ereport, so view readers and backends never wait on them:
+ *
+ * 1. stamp sample_time; every sample of the cycle carries it;
+ * 2. select PG samples under ProcArrayLock (shared);
+ * 3. read their memory usage, holding no lock;
+ * 4. fetch TServer samples, holding no lock, bounded by
+ *    yb_ash_tserver_fetch_timeout_ms;
+ * 5. under the buffer lock, store the TServer samples, then the PG samples,
+ *    then the PG samples' weight.
+ *
+ * A failed fetch stores no TServer samples, but the PG samples are stored.
+ */
+static void
+YbAshCollectSamples(void)
+{
+	TimestampTz sample_time;
+	TimestampTz snapshot_end;
+	TimestampTz memory_end;
+	TimestampTz fetch_end;
+	TimestampTz store_end;
+	int			samples_considered = 0;
+	int			samples_selected;
+	int			i;
+	YbcAshFetchResult fetch_result;
+	const char *fetch_error = NULL;
+
+	sample_time = GetCurrentTimestamp();
+
+	YbAshResizePgSamples();
+	samples_selected = YbSelectPgAshSamples(&samples_considered);
+	snapshot_end = GetCurrentTimestamp();
+
+	pgstat_report_wait_start(WAIT_EVENT_YB_ASH_MEMORY_READ);
+	for (i = 0; i < samples_selected; ++i)
+		copy_non_pgproc_sample_fields(sample_time, &yb_ash_pg_samples[i]);
+	pgstat_report_wait_end();
+	memory_end = GetCurrentTimestamp();
+
+	pgstat_report_wait_start(WAIT_EVENT_YB_ASH_TSERVER_FETCH);
+	fetch_result = YBCFetchTServerAshSamples(sample_time,
+											 yb_ash_tserver_fetch_timeout_ms,
+											 &fetch_error);
+	pgstat_report_wait_end();
+	fetch_end = GetCurrentTimestamp();
+
+	/*
+	 * The PG samples go after the TServer samples, so that
+	 * YbAshFillSampleWeight finds them in the last slots.
+	 */
+	YbAshAcquireBufferLock(true /* exclusive */ );
+	if (fetch_result == YB_ASH_FETCH_OK)
+		YBCCopyFetchedTServerAshSamples(&YbAshGetNextCircularBufferSlot);
+	for (i = 0; i < samples_selected; ++i)
+		*YbAshGetNextCircularBufferSlot() = yb_ash_pg_samples[i];
+	YbAshFillSampleWeight(samples_considered);
+	YbAshReleaseBufferLock();
+	store_end = GetCurrentTimestamp();
+
+	pg_atomic_fetch_add_u64(&yb_ash->cycles, 1);
+	if (fetch_result != YB_ASH_FETCH_OK)
+		pg_atomic_fetch_add_u64(&yb_ash->fetch_failures, 1);
+	if (fetch_result == YB_ASH_FETCH_TIMED_OUT)
+		pg_atomic_fetch_add_u64(&yb_ash->fetch_timeouts, 1);
+
+	YbAshLogCycleWarnings(fetch_result, fetch_error, sample_time, snapshot_end,
+						  memory_end, fetch_end, store_end);
+}
+
+/*
+ * Logs a failed fetch, and a cycle that took more than 3 sampling intervals.
+ * Each warning is logged the first time, then at most once a minute. Neither
+ * is an error: an error would restart the collector.
+ */
+static void
+YbAshLogCycleWarnings(YbcAshFetchResult fetch_result, const char *fetch_error,
+					  TimestampTz sample_time, TimestampTz snapshot_end,
+					  TimestampTz memory_end, TimestampTz fetch_end,
+					  TimestampTz store_end)
+{
+	const int	min_interval_ms = 60 * 1000;
+	uint64		cycles = pg_atomic_read_u64(&yb_ash->cycles);
+	uint64		fetch_failures = pg_atomic_read_u64(&yb_ash->fetch_failures);
+	uint64		fetch_timeouts = pg_atomic_read_u64(&yb_ash->fetch_timeouts);
+	long		cycle_ms = TimestampDifferenceMilliseconds(sample_time, store_end);
+
+	if (fetch_result != YB_ASH_FETCH_OK &&
+		(yb_ash_last_fetch_warning == 0 ||
+		 TimestampDifferenceExceeds(yb_ash_last_fetch_warning, store_end,
+									min_interval_ms)))
+	{
+		yb_ash_last_fetch_warning = store_end;
+		ereport(WARNING,
+				(errmsg("ASH collector: TServer fetch failed: %s", fetch_error),
+				 errdetail("Fetch timeout: %d ms. Cycles: " UINT64_FORMAT
+						   ", fetch failures: " UINT64_FORMAT
+						   ", fetch timeouts: " UINT64_FORMAT ".",
+						   yb_ash_tserver_fetch_timeout_ms, cycles,
+						   fetch_failures, fetch_timeouts)));
+	}
+
+	if (cycle_ms > 3L * yb_ash_sampling_interval_ms &&
+		(yb_ash_last_overrun_warning == 0 ||
+		 TimestampDifferenceExceeds(yb_ash_last_overrun_warning, store_end,
+									min_interval_ms)))
+	{
+		yb_ash_last_overrun_warning = store_end;
+		ereport(WARNING,
+				(errmsg("ASH collector: sampling cycle took %ld ms, sampling interval is %d ms",
+						cycle_ms, yb_ash_sampling_interval_ms),
+				 errdetail("Snapshot: %ld ms, memory: %ld ms, fetch: %ld ms, store: %ld ms. "
+						   "Cycles: " UINT64_FORMAT
+						   ", fetch failures: " UINT64_FORMAT
+						   ", fetch timeouts: " UINT64_FORMAT ".",
+						   TimestampDifferenceMilliseconds(sample_time, snapshot_end),
+						   TimestampDifferenceMilliseconds(snapshot_end, memory_end),
+						   TimestampDifferenceMilliseconds(memory_end, fetch_end),
+						   TimestampDifferenceMilliseconds(fetch_end, store_end),
+						   cycles, fetch_failures, fetch_timeouts)));
+	}
+}
+
+/*
+ * Sizes the PG sample array for the current yb_ash_sample_size. Runs between
+ * cycles, never under an LWLock.
+ */
+static void
+YbAshResizePgSamples(void)
+{
+	int			capacity = Min(yb_ash_sample_size, YbProcArrayMaxProcs());
+
+	if (capacity == yb_ash_pg_samples_capacity)
+		return;
+
+	if (yb_ash_collector_context == NULL)
+		yb_ash_collector_context = AllocSetContextCreate(TopMemoryContext,
+														 "YB ASH collector",
+														 ALLOCSET_DEFAULT_SIZES);
+
+	if (yb_ash_pg_samples != NULL)
+		pfree(yb_ash_pg_samples);
+	yb_ash_pg_samples = MemoryContextAlloc(yb_ash_collector_context,
+										   capacity * sizeof(YbcAshSample));
+	yb_ash_pg_samples_capacity = capacity;
 }
 
 /*
@@ -1036,55 +1202,38 @@ YbAshIncrementCircularBufferIndex(void)
 		yb_ash->index = 0;
 }
 
-static void
-YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
-						int samples_considered)
-{
-	int			random_index;
-	int			replace_index;
-
-	random_index = YBCGetRandomUniformInt(1, samples_considered);
-
-	if (random_index > yb_ash_sample_size)
-		return;
-
-	/*
-	 * -1 because yb_ash->index points to where the next sample should
-	 * be stored.
-	 */
-	replace_index = yb_ash->index - (yb_ash_sample_size - random_index) - 1;
-
-	if (replace_index < 0)
-		replace_index += yb_ash->max_entries;
-
-	YbAshStoreSample(proc, info, sample_time, replace_index);
-}
-
+/*
+ * Called by YbSelectPgAshSamples under ProcArrayLock for each proc that may
+ * be sampled. Reservoir sampling: the first yb_ash_sample_size samples
+ * considered are selected; after that, the n-th sample considered replaces a
+ * selected one with probability yb_ash_sample_size / n.
+ */
 void
-YbAshMaybeIncludeSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
-						int *samples_considered)
+YbAshMaybeIncludeSample(PGPROC *proc, int *samples_considered,
+						int *samples_selected)
 {
 	/*
 	 * Read the wait event once: the backend may have entered an idle wait
 	 * after the caller's idle check.
 	 */
 	YbcWaitEventInfo info = YbGetWaitEventInfo(proc);
+	int			random_index;
 
 	if (YbIsIdleWaitEvent(info.wait_event))
 		return;
 
 	if (++(*samples_considered) <= yb_ash_sample_size)
-		YbAshStoreSample(proc, &info, sample_time, yb_ash->index);
-	else
-		YbAshMaybeReplaceSample(proc, &info, sample_time, *samples_considered);
-}
+	{
+		Assert(*samples_selected < yb_ash_pg_samples_capacity);
+		copy_pgproc_sample_fields(proc, &info,
+								  &yb_ash_pg_samples[(*samples_selected)++]);
+		return;
+	}
 
-void
-YbAshStoreSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time, int index)
-{
-	copy_pgproc_sample_fields(proc, info, index);
-	copy_non_pgproc_sample_fields(sample_time, index);
-	YbAshIncrementCircularBufferIndex();
+	random_index = YBCGetRandomUniformInt(1, *samples_considered);
+	if (random_index <= yb_ash_sample_size)
+		copy_pgproc_sample_fields(proc, &info,
+								  &yb_ash_pg_samples[random_index - 1]);
 }
 
 static YbcWaitEventInfo
@@ -1127,41 +1276,43 @@ YbGetWaitEventInfo(const PGPROC *proc)
 	return info;
 }
 
+/* Fills the fields read from the PGPROC. Called under ProcArrayLock. */
 static void
-copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index)
+copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info,
+						  YbcAshSample *sample)
 {
-	YbcAshSample *cb_sample = &yb_ash->circular_buffer[index];
-
 	LWLockAcquire(&proc->yb_ash_metadata_lock, LW_SHARED);
-	memcpy(&cb_sample->metadata, &proc->yb_ash_metadata, sizeof(YbcAshMetadata));
+	memcpy(&sample->metadata, &proc->yb_ash_metadata, sizeof(YbcAshMetadata));
 	LWLockRelease(&proc->yb_ash_metadata_lock);
 
-	cb_sample->encoded_wait_event_code = info->wait_event;
+	sample->encoded_wait_event_code = info->wait_event;
 	if (info->aux != 0)
-		snprintf(cb_sample->aux_info, sizeof(cb_sample->aux_info), "%u", info->aux);
+		snprintf(sample->aux_info, sizeof(sample->aux_info), "%u", info->aux);
 	else
-		cb_sample->aux_info[0] = '\0';
+		sample->aux_info[0] = '\0';
 }
 
-/* We don't fill the sample weight here. Check YbAshFillSampleWeight */
+/*
+ * Fills the remaining fields, except the sample weight (see
+ * YbAshFillSampleWeight). Reads /proc, so it runs with no LWLock held.
+ */
 static void
-copy_non_pgproc_sample_fields(TimestampTz sample_time, int index)
+copy_non_pgproc_sample_fields(TimestampTz sample_time, YbcAshSample *sample)
 {
-	YbcAshSample *cb_sample = &yb_ash->circular_buffer[index];
 	int64_t		rss_mem_bytes = 0;
 	int64_t		pss_mem_bytes = 0;
 
 	/* top_level_node_id is constant for all PG samples */
 	Assert(YbGetLocalTServerUuid() != NULL);
-	memcpy(cb_sample->top_level_node_id, YbGetLocalTServerUuid(),
-		   sizeof(cb_sample->top_level_node_id));
+	memcpy(sample->top_level_node_id, YbGetLocalTServerUuid(),
+		   sizeof(sample->top_level_node_id));
 
 	/* rpc_request_id is 0 for PG samples */
-	cb_sample->rpc_request_id = 0;
-	cb_sample->sample_time = sample_time;
+	sample->rpc_request_id = 0;
+	sample->sample_time = sample_time;
 
-	YbPgGetCurRssPssMemUsage(cb_sample->metadata.pid, &rss_mem_bytes, &pss_mem_bytes);
-	cb_sample->metadata.pss_mem_bytes = (pss_mem_bytes != -1) ? pss_mem_bytes : rss_mem_bytes;
+	YbPgGetCurRssPssMemUsage(sample->metadata.pid, &rss_mem_bytes, &pss_mem_bytes);
+	sample->metadata.pss_mem_bytes = (pss_mem_bytes != -1) ? pss_mem_bytes : rss_mem_bytes;
 }
 
 /*
@@ -1169,7 +1320,7 @@ copy_non_pgproc_sample_fields(TimestampTz sample_time, int index)
  * number of samples considered. So after inserting all the samples, we go back
  * and update the sample weight
  */
-void
+static void
 YbAshFillSampleWeight(int samples_considered)
 {
 	int			samples_inserted;

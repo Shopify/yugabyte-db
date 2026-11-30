@@ -905,6 +905,13 @@ typedef enum {
   QUERY_ID_TYPE_WALSENDER,
 } YbcAshConstQueryIdType;
 
+// Outcome of the ASH collector's fetch of TServer samples.
+typedef enum {
+  YB_ASH_FETCH_OK,
+  YB_ASH_FETCH_TIMED_OUT,
+  YB_ASH_FETCH_FAILED,
+} YbcAshFetchResult;
+
 typedef struct {
   int attr_num;
   const YbcPgTypeEntity* type_entity;

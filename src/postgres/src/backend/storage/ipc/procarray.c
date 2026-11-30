@@ -5407,11 +5407,17 @@ KnownAssignedXidsReset(void)
 	LWLockRelease(ProcArrayLock);
 }
 
-void
-YbStorePgAshSamples(TimestampTz sample_time)
+/*
+ * Reservoir-select the PG samples of one ASH sampling cycle into the ASH
+ * collector's local array, under ProcArrayLock (shared).  The caller holds no
+ * other LWLock, and nothing here does I/O.  Returns the number of samples
+ * selected and adds the number of samples considered to *samples_considered.
+ */
+int
+YbSelectPgAshSamples(int *samples_considered)
 {
 	int			i;
-	int			samples_considered = 0;
+	int			samples_selected = 0;
 
 	ProcArrayStruct *arrayP = procArray;
 
@@ -5427,11 +5433,20 @@ YbStorePgAshSamples(TimestampTz sample_time)
 			YbIsIdleWaitEvent(proc->wait_event_info))
 			continue;
 
-		YbAshMaybeIncludeSample(proc, arrayP->numProcs, sample_time,
-								&samples_considered);
+		YbAshMaybeIncludeSample(proc, samples_considered, &samples_selected);
 	}
 
 	LWLockRelease(ProcArrayLock);
 
-	YbAshFillSampleWeight(samples_considered);
+	return samples_selected;
+}
+
+/*
+ * The number of entries the proc array can hold, an upper bound on the PG
+ * samples one ASH sampling cycle can select.
+ */
+int
+YbProcArrayMaxProcs(void)
+{
+	return procArray->maxProcs;
 }

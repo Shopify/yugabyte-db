@@ -268,9 +268,9 @@ YbValidateOkeysState
 YbVirtualWalRecord
 YbcAdvisoryLockId
 YbcAdvisoryLockMode
-YbcAshAcquireBufferLock
 YbcAshAuxKind
 YbcAshConstQueryIdType
+YbcAshFetchResult
 YbcAshGetNextCircularBufferSlot
 YbcAshMetadata
 YbcAshQueryPlanPair

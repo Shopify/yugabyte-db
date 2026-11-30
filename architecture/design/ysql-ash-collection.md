@@ -158,9 +158,10 @@ tracker, then each lane's.
 
 Both walks of a call wait until one deadline, `AshCollectionDeadline(client deadline, now)`: the
 client deadline minus `min(500 ms, 10% of the remaining time)`, so that a partial response still
-reaches the client in time to be used. A call without a client deadline (`CoarseTimePoint::max()`,
-from a caller that sets no timeout) waits at most `kAshCollectionWaitWithoutClientDeadline` (5 s),
-and one whose deadline has passed does not wait.
+reaches the client in time to be used. The PG collector's deadline is its fetch timeout (see "PG
+collector"). A call without a client deadline (`CoarseTimePoint::max()`, from a caller that sets no
+timeout) waits at most `ysql_yb_ash_tserver_fetch_timeout_ms`, and one whose deadline has passed
+does not wait.
 
 A reactor that misses the deadline contributes nothing, and neither does one that is shutting down,
 whose task fails to post or is aborted; the other reactors and the local calls are still sampled,
@@ -197,3 +198,78 @@ it is released.
 a protobuf, reactor after reactor, and fails as a whole if one reactor fails. ASH needs none of that
 and must not wait on reactors one by one, so it has its own walk, and `/rpcz` output is unaffected by
 ASH collection.
+
+## PG collector
+
+The collector is the `yb_ash collector` background worker (`YbAshMain`, `yb_ash.c`). Every
+`yb_ash_sampling_interval_ms`, if `yb_enable_ash` is on and `yb_ash_sample_size` is positive, it
+runs one sampling cycle (`YbAshCollectSamples`):
+
+1. **Stamp `sample_time`.** Every sample the cycle stores, PG or TServer, carries it. The PG
+   samples are selected right after it, so they match their timestamp.
+2. **Select PG samples** (`YbSelectPgAshSamples`, in `procarray.c`, where the proc array is
+   visible). Under `ProcArrayLock` shared, each proc that has ASH metadata and is not in an idle wait
+   goes to `YbAshMaybeIncludeSample`. It reads the wait event once, drops the proc if the event is
+   now idle, copies the metadata under the proc's `yb_ash_metadata_lock`, and reservoir-samples
+   into a collector-local array: the first `yb_ash_sample_size` procs are kept, then the n-th
+   replaces a random kept one with probability `yb_ash_sample_size / n`. Nothing here does I/O.
+3. **Read memory.** For each selected sample, `YbPgGetCurRssPssMemUsage` reads the backend's
+   memory usage from `/proc`, with no lock held.
+4. **Fetch TServer samples** (`YBCFetchTServerAshSamples`), with no lock held, bounded by the fetch
+   timeout below. pggate converts the response into a buffer it owns.
+5. **Store.** Under the ASH buffer lock (exclusive): the TServer samples
+   (`YBCCopyFetchedTServerAshSamples`), then the PG samples, then the PG samples' weight
+   (`max(considered, sample_size) / sample_size`), which `YbAshFillSampleWeight` writes into the last
+   `min(considered, sample_size)` slots. That is why the PG samples go last.
+
+No LWLock is held across the RPC, a `/proc` read or an `ereport`. View readers (the buffer lock,
+shared) and backends (`ProcArrayLock`, exclusive) therefore wait at most for step 2 or step 5, both
+in-memory copies. A fetch that fails or times out costs the cycle its TServer samples only: the PG
+samples are still stored. A cycle takes at most the fetch timeout plus its local work.
+
+The PG sample array lives in a `YB ASH collector` memory context under `TopMemoryContext`. Its
+capacity is `min(yb_ash_sample_size, proc array capacity)`, since a cycle cannot select more procs
+than the proc array holds, and it is reallocated between cycles when that value changes. The GUC
+allows up to `INT_MAX`, so sizing the array from it alone could exceed `MaxAllocSize` and send the
+collector into an error-restart loop. pggate's buffer holds at most the request's sample size per
+component and keeps its capacity between cycles. It is not thread-safe; only the collector, which
+is single-threaded, uses it.
+
+### Fetch timeout
+
+`ysql_yb_ash_tserver_fetch_timeout_ms` (runtime, default 5000) is a `kPg` flag, paired with the
+`PGC_SIGHUP` GUC `yb_ash_tserver_fetch_timeout_ms`. The collector passes the GUC's value to every
+fetch, and pggate sends the RPC with deadline now plus that value (`PrepareController(deadline)`;
+the collector has no statement timeout, so that is the RPC's timeout). On the TServer the client
+deadline bounds the reactor walk (see "Deadline"), so a handler whose reactors are late still
+answers before the collector gives up.
+
+It is a GUC because a gflag that only pggate reads reaches a running postgres process only through
+the `FLAGS_*` environment at postmaster start: a runtime change on the TServer would never reach the
+collector. For a `kPg` flag, `PgSupervisor::RegisterPgFlagChangeNotifications` rewrites the
+postgres config and sends SIGHUP, and the collector picks the new value up in
+`HandleMainLoopInterrupts`, before its next cycle.
+
+A handler the collector has given up on keeps its service-pool thread until it returns. Its walk
+ends before the client deadline, so this needs a handler delayed elsewhere (queueing, tracker
+enumeration, `--TEST_ash_active_session_history_delay_ms`). With handlers taking H each, about
+`H / (timeout + interval)` of them run at once on a node.
+
+### Wait events, counters and warnings
+
+`pg_stat_activity` shows the collector in `YbAshMemoryRead` (IO class) during step 3 and in
+`YbAshTServerFetch` (IPC class) during step 4, and in `YbAshMain` between cycles. The fetch does not
+go through pggate's `DoSyncRPC`, so it sets no pggate RPC wait event.
+
+The ASH shared struct holds three `pg_atomic_uint64` counters, written only by the collector:
+`cycles` (cycles completed), `fetch_failures` (failed fetches, timeouts included) and
+`fetch_timeouts`. Two warnings report them, each logged the first time and then at most once a
+minute; neither is an error, which would restart the collector:
+
+- `ASH collector: TServer fetch failed: <status>`, with the timeout and the counters, when a fetch
+  fails or times out;
+- `ASH collector: sampling cycle took <n> ms`, with the duration of each step (snapshot, memory,
+  fetch, store) and the counters, when a cycle takes more than three sampling intervals.
+
+Both are logged after every lock is released. They reach the TServer's log through the postgres
+log.

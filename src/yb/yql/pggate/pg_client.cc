@@ -1826,7 +1826,8 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
-  Result<tserver::PgActiveSessionHistoryResponsePB> ActiveSessionHistory() {
+  Result<tserver::PgActiveSessionHistoryResponsePB> ActiveSessionHistory(
+      CoarseTimePoint deadline) {
     tserver::PgActiveSessionHistoryRequestPB req;
     req.set_fetch_tserver_states(true);
     req.set_fetch_raft_log_appender_states(FLAGS_TEST_ash_fetch_wait_states_for_raft_log);
@@ -1838,7 +1839,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_sample_size(FLAGS_ysql_yb_ash_sample_size);
     tserver::PgActiveSessionHistoryResponsePB resp;
 
-    RETURN_NOT_OK(proxy_.ActiveSessionHistory(req, &resp, PrepareController()));
+    RETURN_NOT_OK(proxy_.ActiveSessionHistory(req, &resp, PrepareController(deadline)));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp;
   }
@@ -2559,8 +2560,9 @@ Result<PgTxnSnapshotPB> PgClient::ImportTxnSnapshot(
 
 Status PgClient::ClearExportedTxnSnapshots() { return impl_->ClearExportedTxnSnapshots(); }
 
-Result<tserver::PgActiveSessionHistoryResponsePB> PgClient::ActiveSessionHistory() {
-  return impl_->ActiveSessionHistory();
+Result<tserver::PgActiveSessionHistoryResponsePB> PgClient::ActiveSessionHistory(
+    CoarseTimePoint deadline) {
+  return impl_->ActiveSessionHistory(deadline);
 }
 
 Result<tserver::PgYCQLStatementStatsResponsePB> PgClient::YCQLStatementStats() {

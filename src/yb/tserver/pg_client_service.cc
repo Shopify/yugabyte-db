@@ -176,11 +176,15 @@ DEFINE_RUNTIME_int32(db_history_retention_pin_log_interval_sec, 60,
     "How often a tserver logs the per-database history retention pins held by its "
     "own PG sessions. 0 disables the logging.");
 
+DEFINE_test_flag(int32, ash_active_session_history_delay_ms, 0,
+    "Delay the ActiveSessionHistory handler by this many milliseconds before it collects.");
+
 DECLARE_uint64(cdc_intent_retention_ms);
 DECLARE_uint64(transaction_heartbeat_usec);
 DECLARE_int32(cdc_read_rpc_timeout_ms);
 DECLARE_int32(db_history_retention_pin_min_txn_age_sec);
 DECLARE_int32(yb_client_admin_operation_timeout_sec);
+DECLARE_int32(ysql_yb_ash_tserver_fetch_timeout_ms);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
@@ -773,15 +777,13 @@ class OpenTableQuery : public OpenTableQueryBase<PgOpenTableRequestPB, PgOpenTab
   return !(getsid(pid) == -1 && errno == ESRCH);
 }
 
-// How long ActiveSessionHistory waits for the reactor walks of a call without a client deadline.
-constexpr auto kAshCollectionWaitWithoutClientDeadline = 5s;
-
 // Until when ActiveSessionHistory waits for the reactor walks. It stops short of the client
 // deadline by min(500ms, 10% of the remaining time), so that a partial response still reaches the
-// client before it gives up.
+// client before it gives up. A call without a client deadline waits at most the collector's fetch
+// timeout.
 CoarseTimePoint AshCollectionDeadline(CoarseTimePoint client_deadline, CoarseTimePoint now) {
   if (client_deadline == CoarseTimePoint::max()) {
-    return now + kAshCollectionWaitWithoutClientDeadline;
+    return now + FLAGS_ysql_yb_ash_tserver_fetch_timeout_ms * 1ms;
   }
   if (client_deadline <= now) {
     return now;
@@ -2560,6 +2562,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       rpc::RpcContext* context) {
     int tserver_samples_considered = 0;
     int cql_samples_considered = 0;
+    if (FLAGS_TEST_ash_active_session_history_delay_ms > 0) {
+      SleepFor(FLAGS_TEST_ash_active_session_history_delay_ms * 1ms);
+    }
     int sample_size = req.sample_size();
     const auto deadline =
         AshCollectionDeadline(context->GetClientDeadline(), CoarseMonoClock::now());
