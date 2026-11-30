@@ -214,7 +214,7 @@ runs one sampling cycle (`YbAshCollectSamples`):
    into a collector-local array: the first `yb_ash_sample_size` procs are kept, then the n-th
    replaces a random kept one with probability `yb_ash_sample_size / n`. Nothing here does I/O.
 3. **Read memory.** For each selected sample, `YbPgGetCurRssPssMemUsage` reads the backend's
-   memory usage from `/proc`, with no lock held.
+   memory usage from `/proc`, with no lock held (see "Memory usage").
 4. **Fetch TServer samples** (`YBCFetchTServerAshSamples`), with no lock held, bounded by the fetch
    timeout below. pggate converts the response into a buffer it owns.
 5. **Store.** Under the ASH buffer lock (exclusive): the TServer samples
@@ -234,6 +234,17 @@ allows up to `INT_MAX`, so sizing the array from it alone could exceed `MaxAlloc
 collector into an error-restart loop. pggate's buffer holds at most the request's sample size per
 component and keeps its capacity between cycles. It is not thread-safe; only the collector, which
 is single-threaded, uses it.
+
+### Memory usage
+
+`YbPgGetCurRssPssMemUsage` (`mcxt.c`), which also fills the memory columns of `pg_stat_activity`,
+sums the `Rss:` and `Pss:` lines of `/proc/<pid>/smaps_rollup`, which holds them over all of the
+process's memory regions in one block. If that file cannot be opened (a kernel without it), it
+sums them over every region of `/proc/<pid>/smaps`. The `Pss_Anon:`, `Pss_File:`, ... lines of the
+rollup do not match `Pss:`. A pid that has exited fails both opens, and with
+`yb_enable_memory_tracking` off nothing is read; both report -1. Reading either file takes the
+target process's memory-map lock for reading, which is why it happens with no LWLock held. Outside
+Linux the resident size comes from `proc_pidinfo` and PSS is unavailable.
 
 ### Fetch timeout
 

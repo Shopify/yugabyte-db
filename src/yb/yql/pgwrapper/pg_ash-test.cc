@@ -16,6 +16,8 @@
 #include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug.h"
+#include "yb/util/curl_util.h"
+#include "yb/util/json_document.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/test_thread_holder.h"
 
@@ -236,6 +238,69 @@ class PgAshTest : public LibPqTestBase {
         "WHERE application_name = 'yb_ash collector'");
   }
 
+  void TestUniqueRpcRequestId() {
+    const int NumKeys = 100;
+    ASSERT_OK(conn_->Execute("CREATE TABLE bankaccounts (id INT PRIMARY KEY, balance INT)"));
+    ASSERT_OK(conn_->Execute("CREATE INDEX bankaccountsidx ON bankaccounts (id, balance)"));
+    for (size_t i = 0; i < NumKeys; ++i) {
+      ASSERT_OK(conn_->Execute(Format(
+          "INSERT INTO bankaccounts VALUES ($0, $1)", i, i)));
+    }
+    for (size_t i = 0; i < NumKeys; ++i) {
+      ASSERT_OK(conn_->Execute(Format("DELETE FROM bankaccounts WHERE id = $0", i)));
+    }
+    const std::string query =
+        "SELECT count(*) "
+        "FROM yb_active_session_history "
+        "WHERE rpc_request_id IS NOT NULL "
+        "GROUP BY sample_time, rpc_request_id "
+        "ORDER BY count DESC "
+        "LIMIT 1";
+    auto count = ASSERT_RESULT(conn_->FetchRow<pgwrapper::PGUint64>(query));
+    ASSERT_EQ(count, 1);
+  }
+
+  // Many sessions write while the view is polled: sampling keeps up, and the samples carry the
+  // workload's query id.
+  void TestCollectorProgressUnderLoad() {
+    constexpr int kSessions = kCollectorLoadSessions;
+    constexpr int kPolls = 10;
+    const std::chrono::milliseconds kPollInterval = 1000ms * kTimeMultiplier;
+    // Time from a cycle's start until the view shows it: the cycle itself, plus one interval.
+    const std::chrono::milliseconds kMaxLag = 1000ms * kTimeMultiplier;
+    auto cleanup = ScopeExit([this] {
+      thread_holder_.Stop();
+    });
+    ASSERT_OK(StartWriteWorkload("load_t", kSessions));
+    ASSERT_OK(WaitFor([this]() -> Result<bool> {
+      return VERIFY_RESULT(conn_->FetchRow<PGUint64>("SELECT COUNT(*) FROM load_t")) >=
+             static_cast<uint64_t>(10 * kSessions);
+    }, 60s * kTimeMultiplier, "workload started"));
+
+    const auto window_start_ms = ASSERT_RESULT(NowMs());
+    int64_t previous_max_ms = 0;
+    for (int i = 0; i != kPolls; ++i) {
+      SleepFor(kPollInterval);
+      const auto [max_ms, now_ms] = ASSERT_RESULT((conn_->FetchRow<int64_t, int64_t>(
+          "SELECT (extract(epoch FROM max(sample_time)) * 1000)::bigint, "
+          "(extract(epoch FROM clock_timestamp()) * 1000)::bigint "
+          "FROM yb_active_session_history")));
+      LOG(INFO) << "Poll " << i << ": latest sample_time " << now_ms - max_ms << " ms ago";
+      ASSERT_GT(max_ms, previous_max_ms);
+      ASSERT_LT(now_ms - max_ms, ToMilliseconds(kMaxLag));
+      previous_max_ms = max_ms;
+    }
+
+    const auto query_id = ASSERT_RESULT(conn_->FetchRow<int64_t>(
+        "SELECT queryid FROM pg_stat_statements WHERE query LIKE 'INSERT INTO load_t%'"));
+    const auto workload_rows = ASSERT_RESULT(conn_->FetchRow<PGUint64>(Format(
+        "SELECT COUNT(*) FROM yb_active_session_history "
+        "WHERE query_id = $0 AND sample_time > to_timestamp($1 / 1000.0)",
+        query_id, window_start_ms)));
+    LOG(INFO) << "Samples of the workload's query: " << workload_rows;
+    ASSERT_GT(workload_rows, 0);
+  }
+
   Status StopAshSampling() {
     // Set the sampling interval to 1 hour, should be enough time for tests to complete before
     // the next sampling
@@ -248,6 +313,7 @@ class PgAshTest : public LibPqTestBase {
   TestThreadHolder thread_holder_;
   static constexpr int kTabletsPerServer = 1;
   static constexpr int kSamplingIntervalMs = 50;
+  static constexpr int kCollectorLoadSessions = 64;
 };
 
 class PgAshMasterMetadataSerializerTest : public PgAshTest {
@@ -366,6 +432,33 @@ class PgAshSlowFetchHandlerTest : public PgAshTest {
  protected:
   static constexpr auto kHandlerDelay = 3000ms;
   static constexpr auto kDefaultFetchTimeout = 5000ms;
+};
+
+// Tablet servers in lane mode, two lanes each. The sandbox's CPUs share one cache domain, which
+// still gives a lane topology.
+class PgAshLanesTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back("--tserver_lanes=2");
+  }
+
+ protected:
+  Status CheckLanesActive() {
+    for (auto* ts : cluster_->tserver_daemons()) {
+      EasyCurl curl;
+      faststring body;
+      RETURN_NOT_OK(curl.FetchURL(
+          Format("http://$0/api/v1/lanes", ts->bound_http_hostport()), &body));
+      JsonDocument doc;
+      auto root = VERIFY_RESULT(doc.Parse(body.ToString()));
+      const auto topology = VERIFY_RESULT(root["topology"].GetString());
+      LOG(INFO) << ts->uuid() << ": " << topology;
+      SCHECK(VERIFY_RESULT(root["lanes_active"].GetBool()), IllegalState,
+             Format("Lane mode is not active on $0: $1", ts->uuid(), topology));
+    }
+    return Status::OK();
+  }
 };
 
 class YbAshV2Test : public PgAshSingleNode {
@@ -750,25 +843,7 @@ TEST_F(PgAshTest, NoMemoryLeaks) {
 }
 
 TEST_F(PgAshTest, UniqueRpcRequestId) {
-  const int NumKeys = 100;
-  ASSERT_OK(conn_->Execute("CREATE TABLE bankaccounts (id INT PRIMARY KEY, balance INT)"));
-  ASSERT_OK(conn_->Execute("CREATE INDEX bankaccountsidx ON bankaccounts (id, balance)"));
-  for (size_t i = 0; i < NumKeys; ++i) {
-    ASSERT_OK(conn_->Execute(Format(
-        "INSERT INTO bankaccounts VALUES ($0, $1)", i, i)));
-  }
-  for (size_t i = 0; i < NumKeys; ++i) {
-    ASSERT_OK(conn_->Execute(Format("DELETE FROM bankaccounts WHERE id = $0", i)));
-  }
-  const std::string query =
-      "SELECT count(*) "
-      "FROM yb_active_session_history "
-      "WHERE rpc_request_id IS NOT NULL "
-      "GROUP BY sample_time, rpc_request_id "
-      "ORDER BY count DESC "
-      "LIMIT 1";
-  auto count = ASSERT_RESULT(conn_->FetchRow<pgwrapper::PGUint64>(query));
-  ASSERT_EQ(count, 1);
+  TestUniqueRpcRequestId();
 }
 
 TEST_F_EX(PgWaitEventAuxTest, NewDatabaseRPCs, PgNewDatabaseWaitEventAux) {
@@ -2227,6 +2302,44 @@ TEST_F_EX(PgAshTest, FetchTimeoutRuntimeChange, PgAshSlowFetchHandlerTest) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_ash_tserver_fetch_timeout_ms")),
             "1s");
+}
+
+// PG samples and pg_stat_activity report the backends' memory usage.
+TEST_F(PgAshTest, PgSamplesHaveMemory) {
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  const auto [samples, min_pss] = ASSERT_RESULT((conn_->FetchRow<int64_t, int64_t>(Format(
+      "SELECT COUNT(*), MIN(pss_mem_bytes) FROM yb_active_session_history "
+      "WHERE pid = $0 AND wait_event_component = 'YSQL' "
+      "AND sample_time > to_timestamp($1 / 1000.0)", sleeper_pid, start_ms))));
+  LOG(INFO) << "PG samples of the sleeping session: " << samples << ", min pss " << min_pss;
+  ASSERT_GE(samples, 3);
+  ASSERT_GT(min_pss, 0);
+
+  const auto activity_pss = ASSERT_RESULT(conn_->FetchRow<int64_t>(Format(
+      "SELECT pss_mem_bytes FROM pg_stat_activity WHERE pid = $0", sleeper_pid)));
+  LOG(INFO) << "pg_stat_activity pss_mem_bytes of the sleeping session: " << activity_pss;
+  ASSERT_GT(activity_pss, 0);
+}
+
+TEST_F(PgAshTest, CollectorProgressUnderLoad) {
+  TestCollectorProgressUnderLoad();
+}
+
+TEST_F(PgAshLanesTest, UniqueRpcRequestId) {
+  ASSERT_OK(CheckLanesActive());
+  TestUniqueRpcRequestId();
+}
+
+TEST_F(PgAshLanesTest, CollectorProgressUnderLoad) {
+  ASSERT_OK(CheckLanesActive());
+  TestCollectorProgressUnderLoad();
 }
 
 } // namespace yb::pgwrapper
