@@ -94,6 +94,7 @@ class ConnectionContextWithQueue : public ConnectionContextBase,
   Status AssignConnection(const ConnectionPtr& conn) override;
   void DumpPB(const DumpRunningRpcsRequestPB& req, RpcConnectionPB* resp)
       ON_REACTOR_THREAD override;
+  void VisitCallsInFlight(const InboundCallVisitor& visitor) ON_REACTOR_THREAD override;
   bool Idle(std::string* reason_not_idle = nullptr)
       ON_REACTOR_THREAD override;
   Status QueueResponse(const ConnectionPtr& conn, InboundCallPtr call) override;

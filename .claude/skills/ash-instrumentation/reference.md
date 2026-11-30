@@ -72,19 +72,28 @@ follows the same pattern:
 
 ## Collector — `src/yb/tserver/pg_client_service.cc`
 
-- `ActiveSessionHistory(req, resp, context)` (~2478): top-level sampler. Pulls RPC wait states via
-  `GetRpcsWaitStates(...)` and non-RPC ones via `AddWaitStatesToResponse(<Tracker>(), ...)`.
-- `GetRpcsWaitStates(...)` (~2423): iterates connections through `messenger->DumpRunningRpcs`
-  (like `DumpRpcCalls`) with `get_wait_state=true`.
-- `AddWaitStatesToResponse(tracker, ...)` (~2454): iterates `tracker.GetWaitStates()`, skips
+Design: `architecture/design/ysql-ash-collection.md`, "TServer collection".
+
+- `ActiveSessionHistory(req, resp, context)`: top-level sampler. Computes one collection deadline
+  (`AshCollectionDeadline`), then pulls RPC wait states via `GetRpcsWaitStates(...)` and non-RPC ones
+  via `AddWaitStatesToResponse(<Tracker>(), ...)`.
+- `GetRpcsWaitStates(...)`: visits every reactor's server-connection calls in parallel with
+  `Messenger::VisitInboundCallsOnAllReactors`, then local calls with `Messenger::VisitLocalCalls`.
+  On the reactor, `CollectCallWaitState` skips calls with no wait state, checks `ShouldIgnoreCall`
+  on the live state, builds the `WaitStateInfoPB` only for kept calls, and checks the protobuf again.
+  Reactors that miss the deadline contribute nothing (log prefix `ASH collection: incomplete
+  reactors`). It does not use `DumpRunningRpcs`, which stays the `/rpcz` path.
+- `AddWaitStatesToResponse(tracker, ...)`: iterates `tracker.GetWaitStates()`, skips
   entries whose live `code()` is `kIdle` before `ToPB`. **A new tracker must get a call here to be
   sampled.**
-- `ShouldIgnoreCall(req, call)` (~2368): per-RPC filter applied by `PopulateWaitStates`/
-  `GetRpcsWaitStates`. Drops calls with no wait state, `kIdle`, and — when
-  `req.ignore_ash_and_perform_calls()` is set — methods `ActiveSessionHistory`, `AcquireAdvisoryLock`,
-  and `Perform`. `Perform` has one allowlist carve-out: `kXCluster_WaitForSafeTime`. The real sampler
-  always sets the flag (`pg_client.cc:1756`), so a service-layer wait event on the `Perform` path must
-  add its code to this `Perform` allowlist or it is dropped in production.
+- `ShouldIgnoreCall(ignore_ash_and_perform_calls, code, method)`: the one per-RPC filter, with
+  overloads that read the code and method from a live `ash::WaitStateInfo` or from a
+  `WaitStateInfoPB`. Drops `kIdle`, and, when `req.ignore_ash_and_perform_calls()` is set, the
+  methods `ActiveSessionHistory`, `AcquireAdvisoryLock`, and `Perform`. `Perform` has one allowlist
+  carve-out: `kXCluster_WaitForSafeTime`. The real sampler always sets the flag
+  (`PgClient::Impl::ActiveSessionHistory` in `src/yb/yql/pggate/pg_client.cc`), so a service-layer
+  wait event on the `Perform` path must add its code to this `Perform` allowlist or it is dropped in
+  production.
 
 ## RPC metadata options — `src/yb/rpc/service.proto` (~14-32)
 

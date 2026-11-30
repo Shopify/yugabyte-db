@@ -115,3 +115,83 @@ comparison of ASH tracking overhead on large hosts, together with `wait_state-be
 (`src/yb/ash/wait_state-benchmark.cc`), which sweeps producer threads over the sharded tracker,
 its legacy mode and a copy of the single-mutex tracker, with lanes off and on. Remove the switch
 once that comparison has been made.
+
+## TServer collection
+
+`PgClientServiceImpl::ActiveSessionHistory` (`pg_client_service.cc`) gathers, in this order: the
+TServer messenger's inbound RPCs, the Perform, flush/compaction and raft-log trackers, the CQL
+messenger's inbound RPCs, then the xCluster and min-running trackers. Reservoir sampling
+(`MaybeIncludeSample`) runs on the handler thread over that sequence, so `samples_considered` and the
+sample weight count each kept wait state once.
+
+### Inbound RPCs: the reactor walk
+
+`GetRpcsWaitStates` reads a messenger's inbound calls with
+`Messenger::VisitInboundCallsOnAllReactors`. It posts one task to every reactor at once, so a
+collection waits about as long as the slowest reactor's queue, not the sum over reactors. The
+messenger's reactor-list lock (`PerCpuRwSharedLock`) is held only while posting, and the tasks are
+posted with `Reactor::ScheduleReactorTask`, which counts a lane handoff from a laned caller.
+
+On its reactor a task walks `server_conns_` only, through `ConnectionContext::VisitCallsInFlight`
+(`ConnectionContextWithCallId` for YB RPC and CQL, `ConnectionContextWithQueue` otherwise), in the
+order `DumpRunningRpcs` lists the calls. Client connections hold outbound calls, which ASH does not
+sample, so they are not walked. For each call the visitor:
+
+1. skips it if it has no wait state;
+2. skips it if `ShouldIgnoreCall` rejects the live state: its code, and with
+   `ignore_ash_and_perform_calls` its aux method, which `WaitStateInfo::TestAuxMethod` tests under the
+   state's spinlock without copying;
+3. builds the `WaitStateInfoPB` (`ToPB`) and skips it if `ShouldIgnoreCall` rejects the protobuf;
+4. appends the protobuf to its reactor's samples.
+
+Only kept calls get a protobuf. The code can change between steps 2 and 3, and step 3 makes the kept
+set exactly what filtering the protobufs alone would keep. `ShouldIgnoreCall(ignore, code, method)`
+is the one filter, with an overload for each form; the `Perform` allowlist lives there.
+
+The handler then samples the visited reactors' outputs in reactor order, and the local calls, which
+`Messenger::VisitLocalCalls` visits on the handler thread with the same filter: the messenger's own
+tracker, then each lane's.
+
+### Deadline
+
+Both walks of a call wait until one deadline, `AshCollectionDeadline(client deadline, now)`: the
+client deadline minus `min(500 ms, 10% of the remaining time)`, so that a partial response still
+reaches the client in time to be used. A call without a client deadline (`CoarseTimePoint::max()`,
+from a caller that sets no timeout) waits at most `kAshCollectionWaitWithoutClientDeadline` (5 s),
+and one whose deadline has passed does not wait.
+
+A reactor that misses the deadline contributes nothing, and neither does one that is shutting down,
+whose task fails to post or is aborted; the other reactors and the local calls are still sampled,
+and `samples_considered` counts only what was visited. The handler then logs a warning starting with
+`ASH collection: incomplete reactors`, at most once a minute, with the visited, total and
+shutting-down reactor counts.
+
+### Lifetime of a walk
+
+A walk's state (a slot per reactor, a mutex and a condition variable) is owned through a
+`shared_ptr` by the caller and by every task. The caller's factory builds each reactor's visitor
+before posting; the task owns the visitor, and the visitor shares its output with the caller through
+a `shared_ptr`. A task finishing after the deadline therefore writes only into its own output and the
+walk state, never into the handler's stack, and the last owner frees them. A slot is marked visited
+under the walk mutex after its visitor returns, and the caller reads the result under the same mutex,
+so it reads only outputs whose writer is done; it never touches the output of a reactor that was not
+visited. No visitor runs, and no task is released, under the walk mutex or the reactor-list lock.
+
+`--TEST_ash_reactor_walk_delay_ms` delays every visit without blocking a reactor: the task re-arms
+the visit with `Messenger::ScheduleOnReactor`, which, called on a reactor thread, runs it on that
+reactor. The collector's own RPC and all other traffic on the reactor keep flowing meanwhile. At
+messenger shutdown the delayed visit gets an abort status and completes its slot empty.
+
+### Local calls
+
+Every local call takes its tracker's `lock_` in `Enqueue` and in `CallProcessed`. `VisitCalls` and
+`DumpRunningRpcs` therefore hold it only to copy the weak pointers, into a vector reserved from the
+map size read under the lock just before; locking the pointers, filtering and dumping happen after
+it is released.
+
+### `DumpRunningRpcs`
+
+`Messenger::DumpRunningRpcs` serves `/rpcz`: it dumps outbound connections, traces and every call as
+a protobuf, reactor after reactor, and fails as a whole if one reactor fails. ASH needs none of that
+and must not wait on reactors one by one, so it has its own walk, and `/rpcz` output is unaffected by
+ASH collection.

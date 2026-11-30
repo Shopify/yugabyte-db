@@ -34,6 +34,7 @@
 
 #include <sys/types.h>
 
+#include <condition_variable>
 #include <list>
 #include <mutex>
 #include <set>
@@ -42,6 +43,8 @@
 #include <thread>
 
 #include "yb/util/logging.h"
+
+#include "yb/ash/wait_state.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/map-util.h"
@@ -75,6 +78,7 @@
 #include "yb/util/status_log.h"
 #include "yb/util/thread_restrictions.h"
 #include "yb/util/trace.h"
+#include "yb/util/unique_lock.h"
 
 using namespace std::literals;
 using namespace std::placeholders;
@@ -110,6 +114,10 @@ DEFINE_UNKNOWN_int32(socket_receive_buffer_size, 0, "Socket receive buffer size,
 
 DEFINE_test_flag(int32, rpc_reactor_index_for_init_failure_simulation,
     -1, "Index of reactor in Messenger to simulate failure of Reactor::Init method");
+
+DEFINE_test_flag(int32, ash_reactor_walk_delay_ms, 0,
+    "Delay each reactor's visit of Messenger::VisitInboundCallsOnAllReactors by this many "
+    "milliseconds, without blocking the reactor.");
 
 namespace yb {
 namespace rpc {
@@ -955,6 +963,143 @@ Status Messenger::DumpRunningRpcs(const DumpRunningRpcsRequestPB& req,
     }
   }
   return Status::OK();
+}
+
+namespace {
+
+// State of one VisitInboundCallsOnAllReactors call. Its tasks hold it through a shared_ptr, so a
+// task that runs after the caller has returned still writes only here and into its own visitor,
+// never into the caller's stack, and the last owner frees it.
+class InboundCallsWalk {
+ public:
+  explicit InboundCallsWalk(size_t num_reactors)
+      : slots_(num_reactors, SlotState::kPending), num_pending_(num_reactors) {}
+
+  void Visited(size_t index) { Complete(index, SlotState::kVisited); }
+  void Aborted(size_t index) { Complete(index, SlotState::kAborted); }
+
+  InboundCallsWalkResult Wait(CoarseTimePoint deadline) {
+    SCOPED_WAIT_STATUS(DumpRunningRpc_WaitOnReactor);
+    UniqueLock lock(mutex_);
+    while (num_pending_ != 0) {
+      if (deadline == CoarseTimePoint::max()) {
+        cond_.wait(GetLockForCondition(lock));
+        continue;
+      }
+      const auto now = CoarseMonoClock::now();
+      if (now >= deadline) {
+        break;
+      }
+      cond_.wait_for(GetLockForCondition(lock), deadline - now);
+    }
+    InboundCallsWalkResult result;
+    result.num_reactors = slots_.size();
+    for (size_t i = 0; i != slots_.size(); ++i) {
+      switch (slots_[i]) {
+        case SlotState::kVisited:
+          result.visited.push_back(i);
+          break;
+        case SlotState::kAborted:
+          ++result.num_aborted;
+          break;
+        case SlotState::kPending:
+          break;
+      }
+    }
+    return result;
+  }
+
+ private:
+  enum class SlotState { kPending, kVisited, kAborted };
+
+  // Called once per slot, after its visitor has returned or instead of running it. No visitor runs
+  // under mutex_, so a visitor may drop the last reference to a call.
+  void Complete(size_t index, SlotState state) {
+    bool all_done;
+    {
+      std::lock_guard lock(mutex_);
+      slots_[index] = state;
+      all_done = --num_pending_ == 0;
+    }
+    if (all_done) {
+      cond_.notify_all();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cond_;
+  std::vector<SlotState> slots_ GUARDED_BY(mutex_);
+  size_t num_pending_ GUARDED_BY(mutex_);
+};
+
+} // namespace
+
+InboundCallsWalkResult Messenger::VisitInboundCallsOnAllReactors(
+    const InboundCallVisitorFactory& visitor_factory, CoarseTimePoint deadline) {
+  DCHECK(!Reactor::IsReactorThread());
+  // reactors_ does not change after Init.
+  const auto num_reactors = reactors_.size();
+  auto walk = std::make_shared<InboundCallsWalk>(num_reactors);
+  ReactorTasks tasks;
+  tasks.reserve(num_reactors);
+  for (size_t index = 0; index != num_reactors; ++index) {
+    tasks.push_back(MakeFunctorReactorTaskWithAbort(
+        [walk, index, visitor = visitor_factory(index)](
+            Reactor* reactor, const Status& status) mutable {
+          if (!status.ok()) {
+            walk->Aborted(index);
+            return;
+          }
+          const auto delay_ms = FLAGS_TEST_ash_reactor_walk_delay_ms;
+          if (delay_ms <= 0) {
+            ReactorThreadRoleGuard guard;
+            reactor->VisitServerCallsInFlight(visitor);
+            walk->Visited(index);
+            return;
+          }
+          // Called on a reactor thread, ScheduleOnReactor runs the functor on that reactor. A
+          // reactor thread must never sleep: the collector's own call and all other traffic on
+          // this reactor would wait behind it.
+          auto scheduled = reactor->messenger().ScheduleOnReactor(
+              [walk, index, reactor, visitor = std::move(visitor)](const Status& status) {
+                if (!status.ok()) {
+                  walk->Aborted(index);
+                  return;
+                }
+                ReactorThreadRoleGuard guard;
+                reactor->VisitServerCallsInFlight(visitor);
+                walk->Visited(index);
+              },
+              delay_ms * 1ms, SOURCE_LOCATION());
+          if (!scheduled.ok()) {
+            walk->Aborted(index);
+          }
+        },
+        SOURCE_LOCATION()));
+  }
+
+  std::vector<size_t> not_posted;
+  {
+    PerCpuRwSharedLock guard(lock_);
+    for (size_t index = 0; index != num_reactors; ++index) {
+      if (!reactors_[index]->ScheduleReactorTask(tasks[index]).ok()) {
+        not_posted.push_back(index);
+      }
+    }
+  }
+  // Dropped outside the reactor-list lock: a task that was not posted owns its visitor.
+  tasks.clear();
+  for (auto index : not_posted) {
+    walk->Aborted(index);
+  }
+  return walk->Wait(deadline);
+}
+
+void Messenger::VisitLocalCalls(const InboundCallVisitor& visitor) {
+  local_call_tracker_.VisitCalls(visitor);
+  for (const auto& state : lane_call_states_) {
+    state->local_call_tracker.VisitCalls(visitor);
+  }
 }
 
 Status Messenger::QueueEventOnAllReactors(

@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -48,6 +49,7 @@
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/rpc/rpc_fwd.h"
+#include "yb/rpc/connection_context.h"
 #include "yb/rpc/io_thread_pool.h"
 #include "yb/rpc/local_call.h"
 #include "yb/rpc/proxy_context.h"
@@ -249,6 +251,18 @@ class MessengerBuilder {
   Cgroup* system_med_cgroup_ = nullptr;
 };
 
+// Outcome of Messenger::VisitInboundCallsOnAllReactors.
+struct InboundCallsWalkResult {
+  // Indexes of the reactors whose calls were visited before the deadline, in reactor order.
+  std::vector<size_t> visited;
+  // Reactors that were shutting down; they were not visited.
+  size_t num_aborted = 0;
+  size_t num_reactors = 0;
+};
+
+// Builds the visitor of the reactor with the given index.
+using InboundCallVisitorFactory = std::function<InboundCallVisitor(size_t reactor_index)>;
+
 // A Messenger is a container for the reactor threads which run event loops for the RPC services.
 // If the process is a server, a Messenger will also have an Acceptor.  In this case, calls received
 // over the connection are enqueued into the messenger's service_queue for processing by a
@@ -312,6 +326,23 @@ class Messenger : public ProxyContext {
   // Dump the current RPCs into the given protobuf.
   Status DumpRunningRpcs(const DumpRunningRpcsRequestPB& req,
                          DumpRunningRpcsResponsePB* resp);
+
+  // Visits the inbound calls in flight on every reactor's server connections, for collectors that
+  // must not hold up a reactor or wait for one reactor after another. One task per reactor is
+  // posted at once, running the visitor visitor_factory(index) on reactor index; the factory is
+  // called on this thread before posting. Waits until every reactor is done or deadline, and must
+  // not be called on a reactor thread.
+  //
+  // A reactor that misses the deadline still runs its visitor later, after this returns. So a
+  // visitor must own what it writes (or share ownership through a shared_ptr), and the caller may
+  // read the output of only the reactors listed in visited: the result is computed under the walk's
+  // mutex, after each listed visitor has returned.
+  InboundCallsWalkResult VisitInboundCallsOnAllReactors(
+      const InboundCallVisitorFactory& visitor_factory, CoarseTimePoint deadline);
+
+  // Calls visitor on this thread for each local call being handled: those of the messenger's own
+  // tracker, then of each lane's tracker, the order DumpRunningRpcs lists them in.
+  void VisitLocalCalls(const InboundCallVisitor& visitor);
 
   void RemoveScheduledTask(ScheduledTaskId task_id);
 

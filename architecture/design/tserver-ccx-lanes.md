@@ -728,8 +728,8 @@ queue.
 **RPC calls.** A laned messenger takes the per-call operation counter of `Messenger::Handle` from
 the calling thread's lane (`RpcServicesCounter`), and tracks local calls in their lane's
 `LocalYBInboundCallTracker`; unlaned threads and calls keep the messenger's own. Shutdown disables
-and drains every counter before shutting services down, and `DumpRunningRpcs` lists the local calls
-of every tracker.
+and drains every counter before shutting services down, and `DumpRunningRpcs` and `VisitLocalCalls`
+(ASH collection) list the local calls of every tracker.
 
 **Client RPC registries.** `rpc::LaneShardedRpcs` gives the client (`YBClient::Data::rpcs_`: master
 RPCs and meta cache lookups) and the transaction manager (heartbeat, commit and abort RPCs) one

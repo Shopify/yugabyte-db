@@ -59,6 +59,7 @@
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/inbound_call.h"
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_controller.h"
@@ -103,6 +104,7 @@
 #include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/thread.h"
+#include "yb/util/trace.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/yb_pg_errcodes.h"
 
@@ -769,6 +771,22 @@ class OpenTableQuery : public OpenTableQueryBase<PgOpenTableRequestPB, PgOpenTab
 
 [[nodiscard]] bool IsPIDExists(pid_t pid) {
   return !(getsid(pid) == -1 && errno == ESRCH);
+}
+
+// How long ActiveSessionHistory waits for the reactor walks of a call without a client deadline.
+constexpr auto kAshCollectionWaitWithoutClientDeadline = 5s;
+
+// Until when ActiveSessionHistory waits for the reactor walks. It stops short of the client
+// deadline by min(500ms, 10% of the remaining time), so that a partial response still reaches the
+// client before it gives up.
+CoarseTimePoint AshCollectionDeadline(CoarseTimePoint client_deadline, CoarseTimePoint now) {
+  if (client_deadline == CoarseTimePoint::max()) {
+    return now + kAshCollectionWaitWithoutClientDeadline;
+  }
+  if (client_deadline <= now) {
+    return now;
+  }
+  return client_deadline - std::min<CoarseDuration>(500ms, (client_deadline - now) / 10);
 }
 
 }  // namespace
@@ -2365,34 +2383,76 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return Status::OK();
   }
 
-  bool ShouldIgnoreCall(
-      const PgActiveSessionHistoryRequestPB& req, const rpc::RpcCallInProgressPB& call) {
-    if (!call.has_wait_state()) {
-      return true;
-    }
-
-    const auto& wait_state = call.wait_state();
-
+  // The one filter for RPC wait states, applied to the live state before building its protobuf and
+  // to the protobuf. To sample a wait code reached under Perform in production, add it to the
+  // Perform allowlist here.
+  static bool ShouldIgnoreCall(
+      bool ignore_ash_and_perform_calls, ash::WaitStateCode code, std::string_view method) {
     // Ignore log-appenders which are just Idle.
-    if (wait_state.wait_state_code() == std::to_underlying(ash::WaitStateCode::kIdle)) {
+    if (code == ash::WaitStateCode::kIdle) {
       return true;
     }
 
     // Ignore ActiveSessionHistory/Perform/AcquireAdvisoryLock calls, if desired.
-    if (req.ignore_ash_and_perform_calls() && wait_state.has_aux_info() &&
-        wait_state.aux_info().has_method()) {
-      const auto& method = wait_state.aux_info().method();
+    if (ignore_ash_and_perform_calls) {
       if (method == "ActiveSessionHistory" || method == "AcquireAdvisoryLock") {
         return true;
       }
       // Ignore Perform calls unless waiting for xCluster safe time.
-      if (method == "Perform" && wait_state.wait_state_code() !=
-              std::to_underlying(ash::WaitStateCode::kXCluster_WaitForSafeTime)) {
+      if (method == "Perform" && code != ash::WaitStateCode::kXCluster_WaitForSafeTime) {
         return true;
       }
     }
 
     return false;
+  }
+
+  static bool ShouldIgnoreCall(
+      bool ignore_ash_and_perform_calls, const ash::WaitStateInfo& wait_state) {
+    const auto code = wait_state.code();
+    if (!ignore_ash_and_perform_calls) {
+      return ShouldIgnoreCall(false, code, {});
+    }
+    return wait_state.TestAuxMethod([code](std::string_view method) {
+      return ShouldIgnoreCall(true, code, method);
+    });
+  }
+
+  static bool ShouldIgnoreCall(
+      bool ignore_ash_and_perform_calls, const WaitStateInfoPB& wait_state) {
+    std::string_view method;
+    if (wait_state.has_aux_info() && wait_state.aux_info().has_method()) {
+      method = wait_state.aux_info().method();
+    }
+    return ShouldIgnoreCall(
+        ignore_ash_and_perform_calls, static_cast<ash::WaitStateCode>(wait_state.wait_state_code()),
+        method);
+  }
+
+  // Appends the wait state of call to samples unless it is filtered out. The code can change
+  // between the live check and ToPB, so the protobuf is checked again, which keeps the result equal
+  // to filtering the protobuf alone.
+  static void CollectCallWaitState(
+      rpc::InboundCall& call, bool ignore_ash_and_perform_calls, bool export_wait_state_names,
+      std::vector<WaitStateInfoPB>& samples) {
+    const auto& wait_state = call.wait_state();
+    if (!wait_state) {
+      return;
+    }
+    if (ShouldIgnoreCall(ignore_ash_and_perform_calls, *wait_state)) {
+      VLOG(3) << "Ignoring " << wait_state->ToString();
+      return;
+    }
+    WaitStateInfoPB wait_state_pb;
+    wait_state->ToPB(&wait_state_pb, export_wait_state_names);
+    VTRACE_TO(
+        3, call.trace(), "Pulled $0",
+        yb::ToString(ash::WaitStateCode(wait_state_pb.wait_state_code())));
+    if (ShouldIgnoreCall(ignore_ash_and_perform_calls, wait_state_pb)) {
+      VLOG(3) << "Ignoring " << wait_state_pb.ShortDebugString();
+      return;
+    }
+    samples.push_back(std::move(wait_state_pb));
   }
 
   void MaybeIncludeSample(
@@ -2408,21 +2468,12 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     }
   }
 
-  void PopulateWaitStates(
-      const PgActiveSessionHistoryRequestPB& req, const yb::rpc::RpcConnectionPB& conn,
-      tserver::WaitStatesPB* resp, int sample_size, int& samples_considered) {
-    for (const auto& call : conn.calls_in_flight()) {
-      if (ShouldIgnoreCall(req, call)) {
-        VLOG(3) << "Ignoring " << call.wait_state().ShortDebugString();
-        continue;
-      }
-      MaybeIncludeSample(resp, call.wait_state(), sample_size, samples_considered);
-    }
-  }
-
+  // Samples the wait states of the component's inbound RPCs: every reactor's, in reactor order,
+  // then the local calls'. Reactors that miss deadline contribute nothing.
   void GetRpcsWaitStates(
       const PgActiveSessionHistoryRequestPB& req, ash::Component component,
-      tserver::WaitStatesPB* resp, int sample_size, int& samples_considered) {
+      CoarseTimePoint deadline, tserver::WaitStatesPB* resp, int sample_size,
+      int& samples_considered) {
     auto* messenger = tablet_server_.GetMessenger(component);
     if (!messenger) {
       return;
@@ -2430,22 +2481,50 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
 
     resp->set_component(std::to_underlying(component));
 
-    rpc::DumpRunningRpcsRequestPB dump_req;
-    rpc::DumpRunningRpcsResponsePB dump_resp;
-    dump_req.set_include_traces(false);
-    dump_req.set_get_wait_state(true);
-    dump_req.set_dump_timed_out(false);
-    dump_req.set_get_local_calls(true);
-    dump_req.set_export_wait_state_code_as_string(req.export_wait_state_code_as_string());
+    const bool ignore_ash_and_perform_calls = req.ignore_ash_and_perform_calls();
+    const bool export_wait_state_names = req.export_wait_state_code_as_string();
 
-    WARN_NOT_OK(messenger->DumpRunningRpcs(dump_req, &dump_resp), "DumpRunningRpcs failed");
-
-    for (const auto& conn : dump_resp.inbound_connections()) {
-      PopulateWaitStates(req, conn, resp, sample_size, samples_considered);
+    // A reactor that misses the deadline fills its samples after this function returns, so each
+    // reactor's samples are owned jointly with its visitor, and only the visited reactors' samples
+    // are read.
+    using Samples = std::vector<WaitStateInfoPB>;
+    std::vector<std::shared_ptr<Samples>> reactor_samples;
+    const auto walk = messenger->VisitInboundCallsOnAllReactors(
+        [&reactor_samples, ignore_ash_and_perform_calls, export_wait_state_names](size_t index)
+            -> rpc::InboundCallVisitor {
+          if (reactor_samples.size() <= index) {
+            reactor_samples.resize(index + 1);
+          }
+          auto samples = std::make_shared<Samples>();
+          reactor_samples[index] = samples;
+          return [samples = std::move(samples), ignore_ash_and_perform_calls,
+                  export_wait_state_names](rpc::InboundCall& call) {
+            CollectCallWaitState(
+                call, ignore_ash_and_perform_calls, export_wait_state_names, *samples);
+          };
+        },
+        deadline);
+    for (auto index : walk.visited) {
+      for (const auto& wait_state_pb : *reactor_samples[index]) {
+        MaybeIncludeSample(resp, wait_state_pb, sample_size, samples_considered);
+      }
+    }
+    if (walk.visited.size() != walk.num_reactors) {
+      YB_LOG_EVERY_N_SECS(WARNING, 60)
+          << "ASH collection: incomplete reactors: " << AsString(component) << " visited "
+          << walk.visited.size() << " of " << walk.num_reactors << " reactors before the deadline ("
+          << walk.num_aborted << " shutting down)";
     }
 
-    if (dump_resp.has_local_calls()) {
-      PopulateWaitStates(req, dump_resp.local_calls(), resp, sample_size, samples_considered);
+    Samples local_samples;
+    messenger->VisitLocalCalls(
+        [&local_samples, ignore_ash_and_perform_calls, export_wait_state_names](
+            rpc::InboundCall& call) {
+      CollectCallWaitState(
+          call, ignore_ash_and_perform_calls, export_wait_state_names, local_samples);
+    });
+    for (const auto& wait_state_pb : local_samples) {
+      MaybeIncludeSample(resp, wait_state_pb, sample_size, samples_considered);
     }
 
     VLOG(3) << __PRETTY_FUNCTION__ << " wait-states: " << yb::ToString(resp->wait_states());
@@ -2481,9 +2560,11 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     int tserver_samples_considered = 0;
     int cql_samples_considered = 0;
     int sample_size = req.sample_size();
+    const auto deadline =
+        AshCollectionDeadline(context->GetClientDeadline(), CoarseMonoClock::now());
     if (req.fetch_tserver_states()) {
-      GetRpcsWaitStates(req, ash::Component::kTServer, resp->mutable_tserver_wait_states(),
-          sample_size, tserver_samples_considered);
+      GetRpcsWaitStates(req, ash::Component::kTServer, deadline,
+          resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
       AddWaitStatesToResponse(
           ash::SharedMemoryPgPerformTracker(), req.export_wait_state_code_as_string(),
           resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
@@ -2499,7 +2580,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
           resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
     }
     if (req.fetch_cql_states()) {
-      GetRpcsWaitStates(req, ash::Component::kYCQL, resp->mutable_cql_wait_states(),
+      GetRpcsWaitStates(req, ash::Component::kYCQL, deadline, resp->mutable_cql_wait_states(),
           sample_size, cql_samples_considered);
     }
     AddWaitStatesToResponse(

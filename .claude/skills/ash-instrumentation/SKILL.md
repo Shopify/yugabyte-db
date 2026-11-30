@@ -199,10 +199,12 @@ and `src/yb/master/async_rpc_tasks.{cc,h}`):
 ## Instrumenting a wait event in the pg_client service layer (`Perform` path)
 
 The collector filters out the high-frequency control RPCs before sampling. `ShouldIgnoreCall(...)`
-in `src/yb/tserver/pg_client_service.cc` (~2398) drops any call whose `aux_info().method()` is
+in `src/yb/tserver/pg_client_service.cc` drops any call whose aux-info method is
 `ActiveSessionHistory`, `AcquireAdvisoryLock`, or `Perform` when `req.ignore_ash_and_perform_calls()`
-is set. The real ASH sampler **always** sets that flag (`pg_client.cc:1756`), so in production these
-RPCs are filtered.
+is set. It is the one filter: the reactor walk applies it to the live wait state and again to the
+`WaitStateInfoPB`, through overloads that both call the `(ignore, code, method)` form. The real ASH
+sampler **always** sets that flag (`PgClient::Impl::ActiveSessionHistory` in
+`src/yb/yql/pggate/pg_client.cc`), so in production these RPCs are filtered.
 
 `Perform` is the main YSQL data path, so most pg_client service-layer work runs under a `Perform`
 call. A wait state you add there is dropped by this filter unless its code is explicitly allowlisted.
@@ -210,12 +212,12 @@ There is one carve-out today: `kXCluster_WaitForSafeTime`.
 
 So when instrumenting a wait event reachable from the pg_client service layer (inside a `Perform`
 handler), **add your `WaitStateCode` to the `Perform` allowlist in `ShouldIgnoreCall`** alongside
-`kXCluster_WaitForSafeTime`, or the sample is silently discarded in production:
+`kXCluster_WaitForSafeTime`, or the sample is silently discarded in production. Edit the
+`(ignore_ash_and_perform_calls, code, method)` overload only; the others delegate to it:
 
 ```cpp
-if (method == "Perform" &&
-    wait_state.wait_state_code() != std::to_underlying(ash::WaitStateCode::kXCluster_WaitForSafeTime) &&
-    wait_state.wait_state_code() != std::to_underlying(ash::WaitStateCode::kYourNewCode)) {
+if (method == "Perform" && code != ash::WaitStateCode::kXCluster_WaitForSafeTime &&
+    code != ash::WaitStateCode::kYourNewCode) {
   return true;
 }
 ```

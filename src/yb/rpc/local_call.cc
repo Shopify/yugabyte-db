@@ -271,6 +271,14 @@ std::vector<LocalYBInboundCallWeakPtr> LocalYBInboundCallTracker::SnapshotCalls(
   return result;
 }
 
+void LocalYBInboundCallTracker::VisitCalls(const InboundCallVisitor& visitor) {
+  for (const auto& weak_call : SnapshotCalls()) {
+    if (auto call = weak_call.lock()) {
+      visitor(*call);
+    }
+  }
+}
+
 Status LocalYBInboundCallTracker::DumpRunningRpcs(
     const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp) {
   const auto active_calls = SnapshotCalls();

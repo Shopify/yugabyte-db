@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "yb/ash/ash_fwd.h"
@@ -579,6 +580,14 @@ class WaitStateInfo {
       pb->set_wait_state_code_as_string(yb::ToString(code));
     }
     aux_info_.ToPB(pb->mutable_aux_info());
+  }
+
+  // Returns predicate(method) for the aux info's method, under the spinlock and without copying
+  // the method. predicate must be short and must not block or allocate.
+  template <class Predicate>
+  bool TestAuxMethod(const Predicate& predicate) const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return predicate(std::string_view(aux_info_.method));
   }
 
   virtual AshMetadata metadata() EXCLUDES(mutex_) {

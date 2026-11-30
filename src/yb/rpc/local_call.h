@@ -193,6 +193,9 @@ class LocalYBInboundCallTracker : public InboundCall::CallProcessedListener {
   Status DumpRunningRpcs(const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp)
       EXCLUDES(lock_);
 
+  // Calls visitor on the calling thread for each call being handled.
+  void VisitCalls(const InboundCallVisitor& visitor) EXCLUDES(lock_);
+
  private:
   // Every local call takes lock_ twice, so it is held only to copy the weak pointers: the vector
   // is reserved before taking it, and the pointers are locked by the caller after releasing it.

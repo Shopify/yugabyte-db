@@ -20,6 +20,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <set>
@@ -1311,6 +1312,45 @@ TEST_F(RpcLanesTest, LocalCallTrackersPerLane) {
   DumpRunningRpcsResponsePB dump_resp;
   ASSERT_OK(messenger->DumpRunningRpcs(dump_req, &dump_resp));
   ASSERT_EQ(dump_resp.local_calls().calls_in_flight_size(), calls.size()) << AsString(dump_resp);
+  latch.Wait();
+  for (const auto& call : calls) {
+    ASSERT_OK(call.controller.status());
+  }
+  server.Shutdown();
+}
+
+// VisitLocalCalls visits the local calls of every lane's tracker and of the messenger's own.
+TEST_F(RpcLanesTest, VisitLocalCallsPerLane) {
+  SKIP_WITHOUT_TOPOLOGY();
+  TEST_SetLaneTopology scope(*topology_);
+  auto server = StartServer(
+      ASSERT_RESULT(LanedBuilder("Server", *topology_).Build()), ServicePriority::kNormal);
+  auto* messenger = server.messenger();
+  Proxy local_proxy(messenger, HostPort());
+  struct Call {
+    RpcController controller;
+    rpc_test::SleepRequestPB req;
+    rpc_test::SleepResponsePB resp;
+  };
+  const std::vector<LaneId> lanes = {LaneId{0}, LaneId{1}, kNoLane};
+  std::vector<Call> calls(lanes.size());
+  CountDownLatch latch(calls.size());
+  for (size_t i = 0; i != calls.size(); ++i) {
+    auto& call = calls[i];
+    call.req.set_sleep_micros(2 * 1000000);
+    call.req.set_deferred(true);
+    call.controller.set_lane(lanes[i]);
+    local_proxy.AsyncRequest(
+        CalculatorServiceMethods::SleepMethod(), /* method_metrics= */ nullptr, call.req,
+        &call.resp, &call.controller, latch.CountDownCallback());
+  }
+  std::vector<int64_t> visited;
+  messenger->VisitLocalCalls([&visited](InboundCall& call) {
+    visited.push_back(call.instance_id());
+  });
+  ASSERT_EQ(visited.size(), calls.size()) << AsString(visited);
+  std::sort(visited.begin(), visited.end());
+  ASSERT_EQ(std::unique(visited.begin(), visited.end()), visited.end());
   latch.Wait();
   for (const auto& call : calls) {
     ASSERT_OK(call.controller.status());

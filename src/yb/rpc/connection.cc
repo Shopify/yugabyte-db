@@ -526,6 +526,11 @@ void Connection::DumpConnectionState(int32_t call_id, const void* call_ptr) cons
       /* $10 */ responses_queued_after_shutdown_.load(std::memory_order_acquire));
 }
 
+void Connection::VisitInboundCallsInFlight(const InboundCallVisitor& visitor) {
+  DCHECK_EQ(direction_, Direction::SERVER);
+  context_->VisitCallsInFlight(visitor);
+}
+
 Status Connection::DumpPB(const DumpRunningRpcsRequestPB& req,
                           RpcConnectionPB* resp) {
   resp->set_remote_ip(yb::ToString(remote()));

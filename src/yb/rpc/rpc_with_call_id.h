@@ -36,6 +36,7 @@ class ConnectionContextWithCallId : public ConnectionContextBase,
 
   Status Store(const InboundCallPtr& call);
   void DumpPB(const DumpRunningRpcsRequestPB& req, RpcConnectionPB* resp) override;
+  void VisitCallsInFlight(const InboundCallVisitor& visitor) override;
 
   uint64_t ProcessedCallCount() override {
     return processed_call_count_.load(std::memory_order_acquire);
