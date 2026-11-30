@@ -1027,6 +1027,12 @@ class HollowTSAdminService : public tserver::TabletServerAdminServiceIf {
     ChangeMetadata(*req, resp, &context);
   }
 
+  void MarkNonConcurrentIndexDone(
+      const tablet::ChangeMetadataRequestPB* req, tserver::ChangeMetadataResponsePB* resp,
+      rpc::RpcContext context) override {
+    ChangeMetadata(*req, resp, &context);
+  }
+
   void GetSafeTime(
       const tserver::GetSafeTimeRequestPB* req, tserver::GetSafeTimeResponsePB* resp,
       rpc::RpcContext context) override {
@@ -1072,6 +1078,8 @@ class HollowTSAdminService : public tserver::TabletServerAdminServiceIf {
                             tserver::FlushTabletsResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(CountIntents, tserver::CountIntentsRequestPB,
                             tserver::CountIntentsResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(ClearRocksDBCache, tserver::ClearRocksDBCacheRequestPB,
+                            tserver::ClearRocksDBCacheResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(AddTableToTablet, tserver::AddTableToTabletRequestPB,
                             tserver::AddTableToTabletResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(RemoveTableFromTablet, tserver::RemoveTableFromTabletRequestPB,
@@ -1819,6 +1827,8 @@ class SimulatedMasterEncryptionService : public master::MasterEncryptionIf {
                                master::ChangeEncryptionInfoResponsePB)
   SIMULATED_MASTER_UNSUPPORTED(IsEncryptionEnabled, master::IsEncryptionEnabledRequestPB,
                                master::IsEncryptionEnabledResponsePB)
+  SIMULATED_MASTER_UNSUPPORTED(SetEncryptionAlgorithm, master::SetEncryptionAlgorithmRequestPB,
+                               master::SetEncryptionAlgorithmResponsePB)
   SIMULATED_MASTER_UNSUPPORTED(AddUniverseKeys, master::AddUniverseKeysRequestPB,
                                master::AddUniverseKeysResponsePB)
   SIMULATED_MASTER_UNSUPPORTED(
