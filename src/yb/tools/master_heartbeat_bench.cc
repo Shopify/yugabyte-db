@@ -677,6 +677,8 @@ class HollowTSAdminService : public tserver::TabletServerAdminServiceIf {
                             tserver::BackfillIndexResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(BackfillDone, tablet::ChangeMetadataRequestPB,
                             tserver::ChangeMetadataResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(MarkNonConcurrentIndexDone, tablet::ChangeMetadataRequestPB,
+                            tserver::ChangeMetadataResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(FlushTablets, tserver::FlushTabletsRequestPB,
                             tserver::FlushTabletsResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(CountIntents, tserver::CountIntentsRequestPB,
