@@ -214,7 +214,8 @@ runs one sampling cycle (`YbAshCollectSamples`):
    into a collector-local array: the first `yb_ash_sample_size` procs are kept, then the n-th
    replaces a random kept one with probability `yb_ash_sample_size / n`. Nothing here does I/O.
 3. **Read memory.** For each selected sample, `YbPgGetCurRssPssMemUsage` reads the backend's
-   memory usage from `/proc`, with no lock held (see "Memory usage").
+   memory usage from `/proc`, with no lock held (see "Memory usage"). A backend that exits after
+   step 2 is still stored, with `pss_mem_bytes` -1.
 4. **Fetch TServer samples** (`YBCFetchTServerAshSamples`), with no lock held, bounded by the fetch
    timeout below. pggate converts the response into a buffer it owns.
 5. **Store.** Under the ASH buffer lock (exclusive): the TServer samples
@@ -224,9 +225,12 @@ runs one sampling cycle (`YbAshCollectSamples`):
 
 No LWLock is held across the RPC, a `/proc` read or an `ereport`. A backend that needs
 `ProcArrayLock` exclusively therefore waits at most for step 2, and a view reader (the buffer lock,
-shared) at most for step 5; both are in-memory copies. A fetch that fails or times out costs the
-cycle its TServer samples only: the PG samples are still stored. A cycle takes at most the fetch
-timeout plus its local work.
+shared) at most for step 5; both are in-memory copies. In turn `yb_active_session_history()` holds
+the buffer lock only while it copies the samples it will return, and builds its rows from the copy.
+It returns one row per call, so a caller can stop early, for example a target-list call under a
+`LIMIT`, and keep its backend open; a lock held between calls would block step 5 until that backend
+exits. A fetch that fails or times out costs the cycle its TServer samples only: the PG samples
+are still stored. A cycle takes at most the fetch timeout plus its local work.
 
 The PG sample array lives in a `YB ASH collector` memory context under `TopMemoryContext`. Its
 capacity is `min(yb_ash_sample_size, proc array capacity)`, since a cycle cannot select more procs

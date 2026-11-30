@@ -1445,7 +1445,7 @@ yb_active_session_history_init(FunctionCallInfo fcinfo,
 	TupleDesc	tupdesc;
 	int			start_index;
 	int			end_index;
-	int		   *cur_index;
+	YbcAshSample *samples = NULL;
 
 	funcctx = SRF_FIRSTCALL_INIT();
 	oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
@@ -1457,7 +1457,12 @@ yb_active_session_history_init(FunctionCallInfo fcinfo,
 
 	funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
-	/* Acquire buffer lock (will be released when iteration completes) */
+	/*
+	 * The samples to return are copied under the buffer lock, and rows are
+	 * built from the copy. The lock is never held between calls: a caller
+	 * may stop iterating early (for example under a LIMIT) and keep the
+	 * backend open, which would block the collector's store indefinitely.
+	 */
 	YbAshAcquireBufferLock(false /* exclusive */ );
 
 	GetAshIndexesFromInput(fcinfo, &start_index, &end_index);
@@ -1484,9 +1489,22 @@ yb_active_session_history_init(FunctionCallInfo fcinfo,
 		}
 	}
 
-	cur_index = (int *) palloc(sizeof(int));
-	*cur_index = start_index;
-	funcctx->user_fctx = cur_index;
+	if (funcctx->max_calls > 0)
+	{
+		int			first_part = Min(funcctx->max_calls,
+									 yb_ash->max_entries - start_index);
+
+		samples = MemoryContextAllocHuge(funcctx->multi_call_memory_ctx,
+										 funcctx->max_calls * sizeof(YbcAshSample));
+		memcpy(samples, &yb_ash->circular_buffer[start_index],
+			   first_part * sizeof(YbcAshSample));
+		memcpy(samples + first_part, yb_ash->circular_buffer,
+			   (funcctx->max_calls - first_part) * sizeof(YbcAshSample));
+	}
+
+	YbAshReleaseBufferLock();
+
+	funcctx->user_fctx = samples;
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -1516,11 +1534,11 @@ yb_active_session_history(PG_FUNCTION_ARGS)
 		Datum		values[ncols];
 		bool		nulls[ncols];
 		HeapTuple	tuple;
-		int		   *cur_index = funcctx->user_fctx;
+		YbcAshSample *samples = funcctx->user_fctx;
 
 		int			j = 0;
 
-		YbcAshSample *sample = &yb_ash->circular_buffer[*cur_index];
+		YbcAshSample *sample = &samples[funcctx->call_cntr];
 		YbcAshMetadata *metadata = &sample->metadata;
 
 		pg_uuid_t	root_request_id;
@@ -1529,7 +1547,6 @@ yb_active_session_history(PG_FUNCTION_ARGS)
 		if (sample->sample_time == 0)
 		{
 			/* The circular buffer is not fully filled yet */
-			YbAshReleaseBufferLock();
 			SRF_RETURN_DONE(funcctx);
 		}
 
@@ -1618,16 +1635,10 @@ yb_active_session_history(PG_FUNCTION_ARGS)
 
 		tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
 
-		if (++(*cur_index) == yb_ash->max_entries)
-			*cur_index = 0;
-
 		SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
 	}
 	else
-	{
-		YbAshReleaseBufferLock();
 		SRF_RETURN_DONE(funcctx);
-	}
 }
 
 static void
