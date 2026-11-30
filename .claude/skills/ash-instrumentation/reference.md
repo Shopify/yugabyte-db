@@ -65,8 +65,10 @@ follows the same pattern:
 
 - `FlushAndCompactionWaitStatesTracker()` — RocksDB flush/compaction.
 - `RaftLogWaitStatesTracker()` — Raft log appender/sync.
-- `SharedMemoryPgPerformTracker()` — shared-memory PG Perform.
-- `SharedMemoryPgAcquireObjectLockTracker()` — object lock acquisition.
+- `SharedMemoryPgPerformTracker()` — PG requests over shared memory (Perform and
+  AcquireObjectLock).
+- `SharedMemoryPgAcquireObjectLockTracker()` — no callers; shared-memory AcquireObjectLock requests
+  use the Perform tracker.
 - `XClusterPollerTracker()` — xCluster pollers.
 - `MinRunningHybridTimeTracker()` — min running hybrid time.
 
@@ -150,9 +152,9 @@ Run:
 `wait_states-itest` does not verify `query_id`; `pg_ash-test.cc` does, by querying
 `yb_active_session_history`. Two reference patterns:
 
-- `TestTServerMetadataSerializer` (~990) — user-driven path: fetch `queryid` from
+- `TestTServerMetadataSerializer` (~1331) — user-driven path: fetch `queryid` from
   `pg_stat_statements`, assert `COUNT(*) ... WHERE query_id = $0` > 0.
-- `TestMinRunningHybridTimeWaitEventHasTabletId` (~1013) — background task: assert against
+- `TestMinRunningHybridTimeWaitEventHasTabletId` (~1354) — background task: assert against
   `std::to_underlying(ash::FixedQueryId::kQueryIdForMinRunningHybridTime)`.
 
 ```bash

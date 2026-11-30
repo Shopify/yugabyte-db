@@ -201,10 +201,13 @@ and `src/yb/master/async_rpc_tasks.{cc,h}`):
 The collector filters out the high-frequency control RPCs before sampling. `ShouldIgnoreCall(...)`
 in `src/yb/tserver/pg_client_service.cc` drops any call whose aux-info method is
 `ActiveSessionHistory`, `AcquireAdvisoryLock`, or `Perform` when `req.ignore_ash_and_perform_calls()`
-is set. It is the one filter: the reactor walk applies it to the live wait state and again to the
-`WaitStateInfoPB`, through overloads that both call the `(ignore, code, method)` form. The real ASH
-sampler **always** sets that flag (`PgClient::Impl::ActiveSessionHistory` in
-`src/yb/yql/pggate/pg_client.cc`), so in production these RPCs are filtered.
+is set. It is the one filter for RPC calls: the reactor walk and the local-call visit apply it to
+the live wait state and again to the `WaitStateInfoPB`, through overloads that both call the
+`(ignore, code, method)` form. Tracker entries do not go through it (`AddWaitStatesToResponse` skips
+only `kIdle`), so requests that arrive over shared memory, held by the Perform tracker, are not
+filtered by method. The real ASH sampler **always** sets that flag
+(`PgClient::Impl::ActiveSessionHistory` in `src/yb/yql/pggate/pg_client.cc`), so in production
+these RPCs are filtered.
 
 `Perform` is the main YSQL data path, so most pg_client service-layer work runs under a `Perform`
 call. A wait state you add there is dropped by this filter unless its code is explicitly allowlisted.

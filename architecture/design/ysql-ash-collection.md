@@ -22,15 +22,19 @@ process has six, each returned by an accessor in `wait_state.h`:
 The Perform tracker is written twice per shared-memory request, from the exchange workers of every
 session. A tracker that took one lock per write would make that lock, and the cache line under it,
 shared by every request in the process. Entries therefore live in shards, each with its own lock,
-and no lock or atomic is written by every tracking thread.
+and no lock or atomic is written by every tracking thread. Sharding covers all six trackers. A
+per-session slot would take even the shard lock off the Perform path, but it covers one tracker and
+needs each session's requests handled one at a time, which is not established (deferred processing
+can run on other threads); it is the fallback if lane shard locks show contention on large hosts.
 
 ### Shards
 
 A shard (`WaitStateTrackerShard`, defined in `wait_state.cc`) is cache-line aligned and holds a
-`std::mutex`, a vector of slots (`WaitStateInfoPtr`) and a free list of slot indexes. Tracking pops a
-free index or appends a slot; untracking clears the slot and pushes its index. In steady state
-neither allocates: a shard's vectors grow to the high-water mark of its concurrent entries and stay
-there.
+`std::mutex`, a vector of slots (`WaitStateInfoPtr`) and a free list of slot indexes. The lock is a
+mutex, not a spinlock: a lane has many more exchange threads than CPUs, so a preempted holder would
+leave spinning waiters burning CPU. Tracking pops a free index or appends a slot; untracking clears
+the slot and pushes its index. In steady state neither allocates: a shard's vectors grow to the
+high-water mark of its concurrent entries and stay there.
 
 `Track` picks the shard:
 
@@ -62,10 +66,10 @@ hold a registration as a member without including `wait_state.h`.
 
 Only a non-null wait state is tracked. With ASH off (`ysql_yb_enable_ash=false`) no wait state is
 created, so every call site skips `Track` and allocates nothing for it. `Track(nullptr)` is a
-DFATAL; in release builds it returns an empty registration and touches no shard. Where a
-callback type must be copyable (`TransactionStatusCallback`), the registration is held in a
-`shared_ptr`, created only when there is a wait state; the last copy of the callback untracks the
-entry if the callback is dropped without being called.
+`LOG(DFATAL)`: fatal in debug builds; in release builds it returns an empty registration and touches
+no shard. Where a callback type must be copyable (`TransactionStatusCallback`), the registration is
+held in a `shared_ptr`, created only when there is a wait state; the last copy of the callback
+untracks the entry if the callback is dropped without being called.
 
 ### Enumeration
 
@@ -121,8 +125,8 @@ once that comparison has been made.
 `PgClientServiceImpl::ActiveSessionHistory` (`pg_client_service.cc`) gathers, in this order: the
 TServer messenger's inbound RPCs, the Perform, flush/compaction and raft-log trackers, the CQL
 messenger's inbound RPCs, then the xCluster and min-running trackers. Reservoir sampling
-(`MaybeIncludeSample`) runs on the handler thread over that sequence, so `samples_considered` and the
-sample weight count each kept wait state once.
+(`MaybeIncludeSample`) runs on the handler thread over that sequence, with one reservoir and sample
+weight for the TServer samples and one for the CQL samples; each kept wait state counts once.
 
 ### Inbound RPCs: the reactor walk
 
@@ -130,7 +134,9 @@ sample weight count each kept wait state once.
 `Messenger::VisitInboundCallsOnAllReactors`. It posts one task to every reactor at once, so a
 collection waits about as long as the slowest reactor's queue, not the sum over reactors. The
 messenger's reactor-list lock (`PerCpuRwSharedLock`) is held only while posting, and the tasks are
-posted with `Reactor::ScheduleReactorTask`, which counts a lane handoff from a laned caller.
+posted with `Reactor::ScheduleReactorTask`, which counts a lane handoff from a laned caller. The
+caller is in `DumpRunningRpc_WaitOnReactor` from before posting until the walk returns, so a reactor
+that visits the caller's own call sees that code.
 
 On its reactor a task walks `server_conns_` only, through `ConnectionContext::VisitCallsInFlight`
 (`ConnectionContextWithCallId` for YB RPC and CQL, `ConnectionContextWithQueue` otherwise), in the
@@ -156,12 +162,12 @@ tracker, then each lane's.
 
 ### Deadline
 
-Both walks of a call wait until one deadline, `AshCollectionDeadline(client deadline, now)`: the
-client deadline minus `min(500 ms, 10% of the remaining time)`, so that a partial response still
-reaches the client in time to be used. The PG collector's deadline is its fetch timeout (see "PG
-collector"). A call without a client deadline (`CoarseTimePoint::max()`, from a caller that sets no
-timeout) waits at most `ysql_yb_ash_tserver_fetch_timeout_ms`, and one whose deadline has passed
-does not wait.
+The TServer and CQL walks of one `ActiveSessionHistory` call wait until one deadline,
+`AshCollectionDeadline(client deadline, now)`: the client deadline minus `min(500 ms, 10% of the
+remaining time)`, so that a partial response still reaches the client in time to be used. The PG
+collector's deadline is its fetch timeout (see "Fetch timeout"). A call without a client deadline
+(`CoarseTimePoint::max()`, from a caller that sets no timeout) waits at most
+`ysql_yb_ash_tserver_fetch_timeout_ms`, and one whose deadline has passed does not wait.
 
 A reactor that misses the deadline contributes nothing, and neither does one that is shutting down,
 whose task fails to post or is aborted; the other reactors and the local calls are still sampled,
@@ -201,9 +207,9 @@ ASH collection.
 
 ## PG collector
 
-The collector is the `yb_ash collector` background worker (`YbAshMain`, `yb_ash.c`). Every
-`yb_ash_sampling_interval_ms`, if `yb_enable_ash` is on and `yb_ash_sample_size` is positive, it
-runs one sampling cycle (`YbAshCollectSamples`):
+The collector is the `yb_ash collector` background worker (`YbAshMain`, `yb_ash.c`). It waits
+`yb_ash_sampling_interval_ms`, then, if `yb_enable_ash` is on and `yb_ash_sample_size` is positive,
+runs one sampling cycle (`YbAshCollectSamples`), and repeats:
 
 1. **Stamp `sample_time`.** Every sample the cycle stores, PG or TServer, carries it. The PG
    samples are selected right after it, so they match their timestamp.
@@ -232,14 +238,16 @@ timeout plus its local work.
 `yb_active_session_history()`, behind the view, keeps the store's wait on readers short too. Under
 the buffer lock it fixes the range to return as absolute sample positions (`total_written` counts
 every sample stored; sample n is in slot `n % max_entries` until overwritten). It then copies the
-range in batches of 4096 samples (512 KiB), each under the lock, and builds each batch's rows into
-the result tuplestore after releasing it. The store therefore waits for at most one batch copy, and
-a reader's memory is one batch plus the tuplestore, which spills to disk beyond `work_mem`; a full
-ring, up to 1 GiB on large hosts, is never copied at once. The rows are built in one call, so no
-lock is held between calls even when a caller stops early, for example a target-list call under a
-`LIMIT`. Before each batch the reader skips positions the collector has overwritten since the range
-was fixed: the result stays oldest first without duplicates, may lack samples overwritten during
-the read, and does not include samples stored after the range was fixed.
+range in batches of 4096 samples (512 KiB; the whole ring if smaller), each under the lock, and
+builds each batch's rows into the result tuplestore after releasing it. The store therefore waits
+for at most one batch copy, and a reader's memory is one batch plus the tuplestore, which spills to
+disk beyond `work_mem`; a full ring, up to 1 GiB on large hosts, is never copied at once. The rows
+are built in one call, so no lock is held between calls even when a caller stops early, for example
+a target-list call under a `LIMIT`. Before each batch the reader skips positions the collector has
+overwritten since the range was fixed: the result stays oldest first without duplicates, may lack
+samples overwritten during the read, and does not include samples stored after the range was fixed.
+Tests shrink the batch with the developer GUC `yb_test_ash_read_batch_size` and pause after each
+batch with `yb_test_ash_read_batch_delay_ms` (both `PGC_SUSET`).
 
 The PG sample array lives in a `YB ASH collector` memory context under `TopMemoryContext`. Its
 capacity is `min(yb_ash_sample_size, proc array capacity)`, since a cycle cannot select more procs
@@ -253,12 +261,13 @@ is single-threaded, uses it.
 
 `YbPgGetCurRssPssMemUsage` (`mcxt.c`), which also fills the memory columns of `pg_stat_activity`,
 sums the `Rss:` and `Pss:` lines of `/proc/<pid>/smaps_rollup`, which holds them over all of the
-process's memory regions in one block. If that file cannot be opened (a kernel without it), it
-sums them over every region of `/proc/<pid>/smaps`. The `Pss_Anon:`, `Pss_File:`, ... lines of the
-rollup do not match `Pss:`. A pid that has exited fails both opens, and with
-`yb_enable_memory_tracking` off nothing is read; both report -1. Reading either file takes the
+process's memory regions in one block. If that file cannot be opened (a kernel without it), it sums
+them over every region of `/proc/<pid>/smaps`. The rollup's `Pss_Anon:`, `Pss_File:`, ... lines are
+not added again: the `Pss:` pattern does not match them. A pid that has exited fails both opens, and
+with `yb_enable_memory_tracking` off nothing is read; both report -1. Reading either file takes the
 target process's memory-map lock for reading, which is why it happens with no LWLock held. Outside
-Linux the resident size comes from `proc_pidinfo` and PSS is unavailable.
+Linux the resident size comes from `proc_pidinfo` and PSS is unavailable. An ASH sample stores PSS
+in `pss_mem_bytes`, or RSS when PSS is -1.
 
 ### Fetch timeout
 
