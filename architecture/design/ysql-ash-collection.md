@@ -222,10 +222,11 @@ runs one sampling cycle (`YbAshCollectSamples`):
    (`max(considered, sample_size) / sample_size`), which `YbAshFillSampleWeight` writes into the last
    `min(considered, sample_size)` slots. That is why the PG samples go last.
 
-No LWLock is held across the RPC, a `/proc` read or an `ereport`. View readers (the buffer lock,
-shared) and backends (`ProcArrayLock`, exclusive) therefore wait at most for step 2 or step 5, both
-in-memory copies. A fetch that fails or times out costs the cycle its TServer samples only: the PG
-samples are still stored. A cycle takes at most the fetch timeout plus its local work.
+No LWLock is held across the RPC, a `/proc` read or an `ereport`. A backend that needs
+`ProcArrayLock` exclusively therefore waits at most for step 2, and a view reader (the buffer lock,
+shared) at most for step 5; both are in-memory copies. A fetch that fails or times out costs the
+cycle its TServer samples only: the PG samples are still stored. A cycle takes at most the fetch
+timeout plus its local work.
 
 The PG sample array lives in a `YB ASH collector` memory context under `TopMemoryContext`. Its
 capacity is `min(yb_ash_sample_size, proc array capacity)`, since a cycle cannot select more procs
