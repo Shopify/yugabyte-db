@@ -2514,10 +2514,14 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       }
     }
     if (walk.visited.size() != walk.num_reactors) {
+      // The deadline is named only if some reactor missed it: at messenger shutdown, every reactor
+      // not visited may be shutting down instead.
+      const bool some_late = walk.visited.size() + walk.num_aborted != walk.num_reactors;
       YB_LOG_EVERY_N_SECS(WARNING, 60)
           << "ASH collection: incomplete reactors: " << AsString(component) << " visited "
-          << walk.visited.size() << " of " << walk.num_reactors << " reactors before the deadline ("
-          << walk.num_aborted << " shutting down)";
+          << walk.visited.size() << " of " << walk.num_reactors << " reactors"
+          << (some_late ? " before the deadline" : "") << " (" << walk.num_aborted
+          << " shutting down)";
     }
 
     Samples local_samples;

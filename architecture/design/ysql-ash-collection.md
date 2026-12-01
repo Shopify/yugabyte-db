@@ -177,7 +177,8 @@ A reactor that misses the deadline contributes nothing, and neither does one tha
 whose task fails to post or is aborted; the other reactors and the local calls are still sampled,
 and `samples_considered` counts only what was visited. The handler then logs a warning starting with
 `ASH collection: incomplete reactors`, at most once a minute, with the visited, total and
-shutting-down reactor counts.
+shutting-down reactor counts. It says "before the deadline" only if some reactor missed it, which
+sets it apart from a walk that races messenger shutdown.
 
 ### Lifetime of a walk
 
