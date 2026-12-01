@@ -360,7 +360,8 @@ class PgClient {
   Result<tserver::PgGetReplicationSlotResponsePB> GetReplicationSlot(
       const ReplicationSlotName& slot_name);
 
-  Result<tserver::PgActiveSessionHistoryResponsePB> ActiveSessionHistory();
+  Result<tserver::PgActiveSessionHistoryResponsePB> ActiveSessionHistory(
+      CoarseTimePoint deadline);
 
   Result<cdc::InitVirtualWALForCDCResponsePB> InitVirtualWALForCDC(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,

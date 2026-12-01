@@ -36,6 +36,14 @@ void ConnectionContextWithCallId::DumpPB(const DumpRunningRpcsRequestPB& req,
   }
 }
 
+void ConnectionContextWithCallId::VisitCallsInFlight(const InboundCallVisitor& visitor) {
+  for (const auto& [_, weak_call] : calls_being_handled_) {
+    if (auto call_ptr = weak_call.lock()) {
+      visitor(*call_ptr);
+    }
+  }
+}
+
 std::string ToString(const InboundCallWeakPtr& weak_ptr) {
   InboundCallPtr call_ptr{weak_ptr.lock()};
   return (call_ptr ? yb::Format("$0", call_ptr) : "deleted");

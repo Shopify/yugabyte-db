@@ -13,9 +13,15 @@
 #include "yb/ash/wait_state.h"
 
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/curl_util.h"
 #include "yb/util/debug.h"
+#include "yb/util/json_document.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/test_thread_holder.h"
+
+#include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -31,6 +37,85 @@ using RPCs = std::vector<ash::PggateRPC>;
 namespace {
 
 const auto kDatabaseName = "yugabyte"s;
+
+// Prefixes of the ASH collector's and the TServer handler's warnings.
+constexpr auto kFetchFailedLogPrefix = "ASH collector: TServer fetch failed";
+constexpr auto kCycleOverrunLogPrefix = "ASH collector: sampling cycle took";
+constexpr auto kIncompleteTServerReactorsLogPrefix =
+    "ASH collection: incomplete reactors: kTServer";
+
+// Counts the lines of a daemon's captured output, which includes its postgres output, that contain
+// each of a set of strings. A daemon has one listener at a time.
+class LogLineCounter : public ExternalDaemon::StringListener {
+ public:
+  LogLineCounter(ExternalDaemon* daemon, std::vector<std::string> patterns)
+      : daemon_(daemon), patterns_(std::move(patterns)), counts_(patterns_.size()) {
+    daemon_->SetLogListener(this);
+  }
+
+  ~LogLineCounter() {
+    Stop();
+  }
+
+  // Detaches from the daemon. The counts no longer change once it returns.
+  void Stop() {
+    if (daemon_) {
+      daemon_->RemoveLogListener(this);
+      daemon_ = nullptr;
+    }
+  }
+
+  size_t Count(size_t pattern_index) const {
+    return counts_[pattern_index].load();
+  }
+
+  void Handle(const GStringPiece& s) override {
+    for (size_t i = 0; i != patterns_.size(); ++i) {
+      if (s.find(patterns_[i]) != GStringPiece::npos) {
+        counts_[i].fetch_add(1);
+      }
+    }
+  }
+
+ private:
+  ExternalDaemon* daemon_;
+  const std::vector<std::string> patterns_;
+  std::vector<std::atomic<size_t>> counts_;
+};
+
+// The ASH rows of one sampling cycle.
+struct AshCycle {
+  int64_t sample_time_ms;
+  int64_t tserver_rows;
+  // YSQL rows of the pid FetchAshCycles was asked about. TServer rows also carry the pid of the
+  // backend whose RPC they sample.
+  int64_t pid_rows;
+};
+
+std::string AshCyclesToString(const std::vector<AshCycle>& cycles) {
+  std::string result;
+  for (const auto& cycle : cycles) {
+    result += Format(
+        "{ $0: tserver $1, pid $2 } ", cycle.sample_time_ms, cycle.tserver_rows, cycle.pid_rows);
+  }
+  return result;
+}
+
+// Gaps between consecutive cycles that have YSQL rows of the pid, oldest first.
+std::vector<int64_t> PidCycleGapsMs(const std::vector<AshCycle>& cycles) {
+  std::vector<int64_t> gaps;
+  std::optional<int64_t> previous;
+  for (const auto& cycle : cycles) {
+    if (cycle.pid_rows == 0) {
+      continue;
+    }
+    if (previous) {
+      gaps.push_back(cycle.sample_time_ms - *previous);
+    }
+    previous = cycle.sample_time_ms;
+  }
+  return gaps;
+}
 
 // Convert list of rpcs to csv
 std::string ConvertToCSV(const RPCs& rpcs) {
@@ -88,6 +173,143 @@ class PgAshTest : public LibPqTestBase {
     return Status::OK();
   }
 
+  // Starts a session that sleeps in pg_sleep, which is not an idle wait, so every sampling cycle
+  // has a YSQL sample of it. Returns its pid. CancelBackend ends it.
+  Result<int32_t> StartSleepingSession() {
+    auto conn = std::make_shared<PGConn>(VERIFY_RESULT(Connect()));
+    const auto pid = VERIFY_RESULT(conn->FetchRow<int32_t>("SELECT pg_backend_pid()"));
+    thread_holder_.AddThreadFunctor([conn] {
+      // Fails when cancelled.
+      WARN_NOT_OK(ResultToStatus(conn->Fetch("SELECT pg_sleep(3600)")), "pg_sleep ended");
+    });
+    return pid;
+  }
+
+  Status CancelBackend(int32_t pid) {
+    auto conn = VERIFY_RESULT(Connect());
+    return ResultToStatus(conn.FetchRow<bool>(Format("SELECT pg_cancel_backend($0)", pid)));
+  }
+
+  // Inserts rows into a new table from num_sessions sessions until thread_holder_ stops.
+  Status StartWriteWorkload(const std::string& table, int num_sessions) {
+    RETURN_NOT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", table));
+    for (int session = 0; session != num_sessions; ++session) {
+      thread_holder_.AddThreadFunctor(
+          [this, table, session, num_sessions, &stop = thread_holder_.stop_flag()] {
+        auto conn = ASSERT_RESULT(Connect());
+        for (int key = session; !stop; key += num_sessions) {
+          ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, $1)", table, key));
+        }
+      });
+    }
+    return Status::OK();
+  }
+
+  // Milliseconds since the epoch, on the clock that stamps sample_time.
+  Result<int64_t> NowMs() {
+    return conn_->FetchRow<int64_t>(
+        "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint");
+  }
+
+  // The sampling cycles after since_ms, oldest first.
+  Result<std::vector<AshCycle>> FetchAshCycles(int32_t pid, int64_t since_ms) {
+    const auto rows = VERIFY_RESULT((conn_->FetchRows<int64_t, int64_t, int64_t>(Format(
+        "SELECT (extract(epoch FROM sample_time) * 1000)::bigint AS t, "
+        "COUNT(*) FILTER (WHERE wait_event_component = 'TServer'), "
+        "COUNT(*) FILTER (WHERE pid = $0 AND wait_event_component = 'YSQL') "
+        "FROM yb_active_session_history WHERE sample_time > to_timestamp($1 / 1000.0) "
+        "GROUP BY t ORDER BY t", pid, since_ms))));
+    std::vector<AshCycle> cycles;
+    for (const auto& [sample_time_ms, tserver_rows, pid_rows] : rows) {
+      cycles.push_back({sample_time_ms, tserver_rows, pid_rows});
+    }
+    return cycles;
+  }
+
+  // Waits until num_cycles cycles after since_ms have YSQL rows of pid.
+  Status WaitForPidCycles(int32_t pid, int64_t since_ms, size_t num_cycles, MonoDelta timeout) {
+    return WaitFor([this, pid, since_ms, num_cycles]() -> Result<bool> {
+      const auto cycles = VERIFY_RESULT(FetchAshCycles(pid, since_ms));
+      return static_cast<size_t>(std::count_if(
+          cycles.begin(), cycles.end(), [](const auto& cycle) { return cycle.pid_rows > 0; }))
+          >= num_cycles;
+    }, timeout, Format("$0 sampling cycles with rows of pid $1", num_cycles, pid));
+  }
+
+  Result<std::string> CollectorWaitEvent() {
+    return conn_->FetchRow<std::string>(
+        "SELECT COALESCE(wait_event, '') FROM pg_stat_activity "
+        "WHERE application_name = 'yb_ash collector'");
+  }
+
+  void TestUniqueRpcRequestId() {
+    const int NumKeys = 100;
+    ASSERT_OK(conn_->Execute("CREATE TABLE bankaccounts (id INT PRIMARY KEY, balance INT)"));
+    ASSERT_OK(conn_->Execute("CREATE INDEX bankaccountsidx ON bankaccounts (id, balance)"));
+    for (size_t i = 0; i < NumKeys; ++i) {
+      ASSERT_OK(conn_->Execute(Format(
+          "INSERT INTO bankaccounts VALUES ($0, $1)", i, i)));
+    }
+    for (size_t i = 0; i < NumKeys; ++i) {
+      ASSERT_OK(conn_->Execute(Format("DELETE FROM bankaccounts WHERE id = $0", i)));
+    }
+    const std::string query =
+        "SELECT count(*) "
+        "FROM yb_active_session_history "
+        "WHERE rpc_request_id IS NOT NULL "
+        "GROUP BY sample_time, rpc_request_id "
+        "ORDER BY count DESC "
+        "LIMIT 1";
+    auto count = ASSERT_RESULT(conn_->FetchRow<pgwrapper::PGUint64>(query));
+    ASSERT_EQ(count, 1);
+  }
+
+  // Many sessions write while the view is polled: sampling keeps up, and the samples carry the
+  // workload's query id.
+  void TestCollectorProgressUnderLoad() {
+    constexpr int kSessions = kCollectorLoadSessions;
+    constexpr int kPolls = 10;
+    const std::chrono::milliseconds kPollInterval = 1000ms * kTimeMultiplier;
+    // Time from a cycle's start until the view shows it: the cycle itself, plus one interval.
+    const std::chrono::milliseconds kMaxLag = 1000ms * kTimeMultiplier;
+    auto cleanup = ScopeExit([this] {
+      thread_holder_.Stop();
+    });
+    ASSERT_OK(StartWriteWorkload("load_t", kSessions));
+    ASSERT_OK(WaitFor([this]() -> Result<bool> {
+      return VERIFY_RESULT(conn_->FetchRow<PGUint64>("SELECT COUNT(*) FROM load_t")) >=
+             static_cast<uint64_t>(10 * kSessions);
+    }, 60s * kTimeMultiplier, "workload started"));
+
+    // At this load reading the sessions' memory is most of each cycle, so polling sees it.
+    ASSERT_OK(WaitFor([this]() -> Result<bool> {
+      return VERIFY_RESULT(CollectorWaitEvent()) == "YbAshMemoryRead";
+    }, 30s * kTimeMultiplier, "collector in YbAshMemoryRead"));
+
+    const auto window_start_ms = ASSERT_RESULT(NowMs());
+    int64_t previous_max_ms = 0;
+    for (int i = 0; i != kPolls; ++i) {
+      SleepFor(kPollInterval);
+      const auto [max_ms, now_ms] = ASSERT_RESULT((conn_->FetchRow<int64_t, int64_t>(
+          "SELECT (extract(epoch FROM max(sample_time)) * 1000)::bigint, "
+          "(extract(epoch FROM clock_timestamp()) * 1000)::bigint "
+          "FROM yb_active_session_history")));
+      LOG(INFO) << "Poll " << i << ": latest sample_time " << now_ms - max_ms << " ms ago";
+      ASSERT_GT(max_ms, previous_max_ms);
+      ASSERT_LT(now_ms - max_ms, ToMilliseconds(kMaxLag));
+      previous_max_ms = max_ms;
+    }
+
+    const auto query_id = ASSERT_RESULT(conn_->FetchRow<int64_t>(
+        "SELECT queryid FROM pg_stat_statements WHERE query LIKE 'INSERT INTO load_t%'"));
+    const auto workload_rows = ASSERT_RESULT(conn_->FetchRow<PGUint64>(Format(
+        "SELECT COUNT(*) FROM yb_active_session_history "
+        "WHERE query_id = $0 AND sample_time > to_timestamp($1 / 1000.0)",
+        query_id, window_start_ms)));
+    LOG(INFO) << "Samples of the workload's query: " << workload_rows;
+    ASSERT_GT(workload_rows, 0);
+  }
+
   Status StopAshSampling() {
     // Set the sampling interval to 1 hour, should be enough time for tests to complete before
     // the next sampling
@@ -100,6 +322,7 @@ class PgAshTest : public LibPqTestBase {
   TestThreadHolder thread_holder_;
   static constexpr int kTabletsPerServer = 1;
   static constexpr int kSamplingIntervalMs = 50;
+  static constexpr int kCollectorLoadSessions = 64;
 };
 
 class PgAshMasterMetadataSerializerTest : public PgAshTest {
@@ -183,6 +406,82 @@ class PgAshWritePipeliningTest : public PgAshTest {
     options->extra_tserver_flags.push_back(Format(
         "--TEST_delay_update_consensus_requests_ms=$0", 2 * kTimeMultiplier * kSamplingIntervalMs));
   }
+};
+
+// The fetch timeout is a startup flag. It reaches postgres through the FLAGS_* environment and the
+// generated postgres config at postmaster start, a different path from the runtime change that
+// FetchTimeoutRuntimeChange covers.
+class PgAshSlowReactorWalkTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(
+        Format("--ysql_yb_ash_tserver_fetch_timeout_ms=$0", ToMilliseconds(kFetchTimeout)));
+  }
+
+ protected:
+  const std::chrono::milliseconds kFetchTimeout = 1000ms * kTimeMultiplier;
+  const std::chrono::milliseconds kWalkDelay = 3 * kFetchTimeout;
+};
+
+// Every ActiveSessionHistory call sleeps before collecting, longer than a fetch takes before the
+// timeout is changed and shorter than the default timeout.
+class PgAshSlowFetchHandlerTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_ash_active_session_history_delay_ms=$0", ToMilliseconds(kHandlerDelay)));
+    // Slow replication keeps a write's inbound Write or UpdateConsensus call in flight on every
+    // tablet server for most of the write, so that a fetch that succeeds has TServer samples.
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_delay_update_consensus_requests_ms=$0", 2 * kTimeMultiplier * kSamplingIntervalMs));
+  }
+
+ protected:
+  static constexpr auto kHandlerDelay = 3000ms;
+  static constexpr auto kDefaultFetchTimeout = 5000ms;
+};
+
+// Tablet servers in lane mode, two lanes each. The sandbox's CPUs share one cache domain, which
+// still gives a lane topology.
+class PgAshLanesTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back("--tserver_lanes=2");
+  }
+
+ protected:
+  Status CheckLanesActive() {
+    for (auto* ts : cluster_->tserver_daemons()) {
+      EasyCurl curl;
+      faststring body;
+      RETURN_NOT_OK(curl.FetchURL(
+          Format("http://$0/api/v1/lanes", ts->bound_http_hostport()), &body));
+      JsonDocument doc;
+      auto root = VERIFY_RESULT(doc.Parse(body.ToString()));
+      const auto topology = VERIFY_RESULT(root["topology"].GetString());
+      LOG(INFO) << ts->uuid() << ": " << topology;
+      SCHECK(VERIFY_RESULT(root["lanes_active"].GetBool()), IllegalState,
+             Format("Lane mode is not active on $0: $1", ts->uuid(), topology));
+    }
+    return Status::OK();
+  }
+};
+
+// A circular buffer of 16 KiB, 128 samples, which the collector wraps around within seconds.
+class PgAshSmallBufferTest : public PgAshSingleNode {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    options->extra_tserver_flags.push_back(
+        Format("--ysql_yb_ash_circular_buffer_size=$0", kBufferKiB));
+    PgAshSingleNode::UpdateMiniClusterOptions(options);
+  }
+
+ protected:
+  static constexpr int kBufferKiB = 16;
+  static constexpr size_t kBufferSamples = kBufferKiB * 1024 / sizeof(YbcAshSample);
 };
 
 class YbAshV2Test : public PgAshSingleNode {
@@ -567,25 +866,7 @@ TEST_F(PgAshTest, NoMemoryLeaks) {
 }
 
 TEST_F(PgAshTest, UniqueRpcRequestId) {
-  const int NumKeys = 100;
-  ASSERT_OK(conn_->Execute("CREATE TABLE bankaccounts (id INT PRIMARY KEY, balance INT)"));
-  ASSERT_OK(conn_->Execute("CREATE INDEX bankaccountsidx ON bankaccounts (id, balance)"));
-  for (size_t i = 0; i < NumKeys; ++i) {
-    ASSERT_OK(conn_->Execute(Format(
-        "INSERT INTO bankaccounts VALUES ($0, $1)", i, i)));
-  }
-  for (size_t i = 0; i < NumKeys; ++i) {
-    ASSERT_OK(conn_->Execute(Format("DELETE FROM bankaccounts WHERE id = $0", i)));
-  }
-  const std::string query =
-      "SELECT count(*) "
-      "FROM yb_active_session_history "
-      "WHERE rpc_request_id IS NOT NULL "
-      "GROUP BY sample_time, rpc_request_id "
-      "ORDER BY count DESC "
-      "LIMIT 1";
-  auto count = ASSERT_RESULT(conn_->FetchRow<pgwrapper::PGUint64>(query));
-  ASSERT_EQ(count, 1);
+  TestUniqueRpcRequestId();
 }
 
 TEST_F_EX(PgWaitEventAuxTest, NewDatabaseRPCs, PgNewDatabaseWaitEventAux) {
@@ -845,6 +1126,8 @@ TEST_F(PgAshSingleNode, CheckWaitEventsDescription) {
       "OnCpu_Active",
       "QueryDiagnosticsMain",
       "YbAshMain",
+      "YbAshMemoryRead",
+      "YbAshTServerFetch",
       "YBParallelScanEmpty",
       "YBTxnConflictBackoff",
       "CopyCommandStreamRead",
@@ -1861,6 +2144,371 @@ TEST_F_EX(PgAshTest, WritePipeliningWaitAttributedToStatement, PgAshWritePipelin
   ASSERT_GT(drained, 0) << "No attributed YBClient_WaitingForPipelinedWrites samples; the commit "
                         << "was not deferred behind the async writes, or the drain is not "
                         << "instrumented.";
+}
+
+// A fetch that times out costs the cycle its TServer samples only: the PG samples are still
+// stored, the cycle takes about the fetch timeout, and no lock the view needs is held across the
+// fetch. Also the positive control for the fetch-failure warning that
+// SlowReactorWalkBoundedByDeadline asserts is absent.
+TEST_F(PgAshTest, SlowTServerFetchKeepsPgSamples) {
+  const std::chrono::milliseconds kFetchTimeout = 1000ms * kTimeMultiplier;
+  const std::chrono::milliseconds kHandlerDelay = 3 * kFetchTimeout;
+  const std::chrono::milliseconds kSlack = 500ms * kTimeMultiplier;
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ash_active_session_history_delay_ms", "0"),
+                "reset handler delay");
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+
+  // A few healthy cycles first, so that the window below starts after startup.
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  // The fetch-failure warning logs the first failure, then at most once a minute, so the listener
+  // is attached before the fault starts.
+  LogLineCounter log_lines(pg_ts, {kFetchFailedLogPrefix, kCycleOverrunLogPrefix});
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_ash_tserver_fetch_timeout_ms", AsString(ToMilliseconds(kFetchTimeout))));
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "TEST_ash_active_session_history_delay_ms", AsString(ToMilliseconds(kHandlerDelay))));
+
+  ASSERT_OK(WaitFor([&log_lines] { return log_lines.Count(0) > 0; },
+                    10 * kHandlerDelay, "fetch-failure warning"));
+  const auto fault_ms = ASSERT_RESULT(NowMs());
+
+  // While the collector waits for the fetch, the view reads the buffer without waiting.
+  for (int i = 0; i != 10; ++i) {
+    ASSERT_OK(WaitFor([this]() -> Result<bool> {
+      return VERIFY_RESULT(CollectorWaitEvent()) == "YbAshTServerFetch";
+    }, 10 * kHandlerDelay, "collector in YbAshTServerFetch"));
+    const auto read_start = MonoTime::Now();
+    ASSERT_OK(ResultToStatus(
+        conn_->FetchRow<PGUint64>("SELECT COUNT(*) FROM yb_active_session_history")));
+    const auto read_time = MonoTime::Now() - read_start;
+    LOG(INFO) << "View read during the fetch took " << read_time;
+    ASSERT_LT(read_time, MonoDelta(kFetchTimeout / 5));
+  }
+
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, fault_ms, 5, 10 * kHandlerDelay));
+  const auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, fault_ms));
+  LOG(INFO) << "Cycles with failing fetches: " << AshCyclesToString(cycles);
+  for (const auto& cycle : cycles) {
+    ASSERT_EQ(cycle.tserver_rows, 0) << AshCyclesToString(cycles);
+  }
+  const auto gaps = PidCycleGapsMs(cycles);
+  ASSERT_GE(gaps.size(), 4U) << AshCyclesToString(cycles);
+  for (auto gap : gaps) {
+    ASSERT_GE(gap, ToMilliseconds(kFetchTimeout)) << AshCyclesToString(cycles);
+    ASSERT_LT(gap, ToMilliseconds(kFetchTimeout + kSamplingIntervalMs * 1ms + kSlack))
+        << AshCyclesToString(cycles);
+  }
+
+  log_lines.Stop();
+  LOG(INFO) << "Fetch-failure warnings: " << log_lines.Count(0)
+            << ", cycle overrun warnings: " << log_lines.Count(1);
+}
+
+// When every reactor is late, the TServer handler returns what it has before the collector's fetch
+// times out. The walk waits until the client deadline minus its margin, min(500ms, 10%) = 100ms of
+// a 1s fetch timeout, so this drives the margin path of AshCollectionDeadline to expiry.
+TEST_F_EX(PgAshTest, SlowReactorWalkBoundedByDeadline, PgAshSlowReactorWalkTest) {
+  const std::chrono::milliseconds kSlack = 500ms * kTimeMultiplier;
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ash_reactor_walk_delay_ms", "0"),
+                "reset walk delay");
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  ASSERT_OK(StartWriteWorkload("t", 2));
+
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  // Both lines are rate-limited and log the first occurrence, so the listener is attached before
+  // the walk delay starts. It is removed before the cluster shuts down, when the closed CQL
+  // messenger's walk also logs an incomplete-reactors line.
+  LogLineCounter log_lines(pg_ts, {kIncompleteTServerReactorsLogPrefix, kFetchFailedLogPrefix});
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "TEST_ash_reactor_walk_delay_ms", AsString(ToMilliseconds(kWalkDelay))));
+  const auto fault_ms = ASSERT_RESULT(NowMs());
+
+  const auto kCycle = kFetchTimeout + kSamplingIntervalMs * 1ms;
+  SleepFor(10 * kCycle);
+  log_lines.Stop();
+
+  const auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, fault_ms));
+  LOG(INFO) << "Cycles with slow reactor walks: " << AshCyclesToString(cycles);
+  int64_t tserver_rows = 0;
+  for (const auto& cycle : cycles) {
+    tserver_rows += cycle.tserver_rows;
+  }
+  // Only tracker entries can be sampled while every reactor is late, so this is not a gate.
+  LOG(INFO) << "TServer rows: " << tserver_rows;
+
+  // A handler that waited for the late reactors would make every fetch time out.
+  ASSERT_EQ(log_lines.Count(1), 0) << "a fetch failed";
+  ASSERT_GT(log_lines.Count(0), 0) << "the reactor walks were not late";
+  const auto gaps = PidCycleGapsMs(cycles);
+  ASSERT_GE(gaps.size(), 5U) << AshCyclesToString(cycles);
+  for (auto gap : gaps) {
+    ASSERT_LT(gap, ToMilliseconds(kCycle + kSlack)) << AshCyclesToString(cycles);
+  }
+}
+
+// A runtime change of ysql_yb_ash_tserver_fetch_timeout_ms reaches the collector's fetch: with a
+// handler that takes 3s, the default 5s timeout lets fetches succeed and cycles take about 3s; at
+// 1s the fetches time out, so new cycles have no TServer rows and take about 1s.
+TEST_F_EX(PgAshTest, FetchTimeoutRuntimeChange, PgAshSlowFetchHandlerTest) {
+  constexpr auto kNewFetchTimeout = 1000ms;
+  const std::chrono::milliseconds kSlack = 500ms * kTimeMultiplier;
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ash_active_session_history_delay_ms", "0"),
+                "reset handler delay");
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  ASSERT_OK(StartWriteWorkload("t", 2));
+
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(
+      sleeper_pid, start_ms, 4, 10 * kDefaultFetchTimeout * kTimeMultiplier));
+  auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, start_ms));
+  LOG(INFO) << "Cycles with the default timeout: " << AshCyclesToString(cycles);
+  int64_t tserver_rows = 0;
+  for (const auto& cycle : cycles) {
+    tserver_rows += cycle.tserver_rows;
+  }
+  ASSERT_GT(tserver_rows, 0) << AshCyclesToString(cycles);
+  auto gaps = PidCycleGapsMs(cycles);
+  ASSERT_GE(gaps.size(), 3U);
+  for (auto gap : gaps) {
+    ASSERT_GE(gap, ToMilliseconds(kHandlerDelay)) << AshCyclesToString(cycles);
+    ASSERT_LT(gap, ToMilliseconds(kDefaultFetchTimeout)) << AshCyclesToString(cycles);
+  }
+
+  const auto change_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_ash_tserver_fetch_timeout_ms", AsString(ToMilliseconds(kNewFetchTimeout))));
+
+  // The last four cycles have no TServer rows and are about 1s apart.
+  const auto max_gap_ms = ToMilliseconds(kNewFetchTimeout + kSamplingIntervalMs * 1ms + kSlack);
+  const auto status = WaitFor([&]() -> Result<bool> {
+    cycles = VERIFY_RESULT(FetchAshCycles(sleeper_pid, change_ms));
+    std::vector<AshCycle> pid_cycles;
+    for (const auto& cycle : cycles) {
+      if (cycle.pid_rows > 0) {
+        pid_cycles.push_back(cycle);
+      }
+    }
+    if (pid_cycles.size() < 4) {
+      return false;
+    }
+    for (auto i = pid_cycles.size() - 4; i != pid_cycles.size(); ++i) {
+      if (pid_cycles[i].tserver_rows != 0) {
+        return false;
+      }
+      if (i + 1 != pid_cycles.size()) {
+        const auto gap = pid_cycles[i + 1].sample_time_ms - pid_cycles[i].sample_time_ms;
+        if (gap < ToMilliseconds(kNewFetchTimeout) || gap >= max_gap_ms) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, 10 * kDefaultFetchTimeout * kTimeMultiplier, "cycles with the new timeout");
+  LOG(INFO) << "Cycles after the change: " << AshCyclesToString(cycles);
+  ASSERT_OK(status);
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_ash_tserver_fetch_timeout_ms")),
+            "1s");
+}
+
+// PG samples and pg_stat_activity report the backends' memory usage.
+TEST_F(PgAshTest, PgSamplesHaveMemory) {
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  const auto [samples, min_pss] = ASSERT_RESULT((conn_->FetchRow<int64_t, int64_t>(Format(
+      "SELECT COUNT(*), MIN(pss_mem_bytes) FROM yb_active_session_history "
+      "WHERE pid = $0 AND wait_event_component = 'YSQL' "
+      "AND sample_time > to_timestamp($1 / 1000.0)", sleeper_pid, start_ms))));
+  LOG(INFO) << "PG samples of the sleeping session: " << samples << ", min pss " << min_pss;
+  ASSERT_GE(samples, 3);
+  ASSERT_GT(min_pss, 0);
+
+  const auto activity_pss = ASSERT_RESULT(conn_->FetchRow<int64_t>(Format(
+      "SELECT pss_mem_bytes FROM pg_stat_activity WHERE pid = $0", sleeper_pid)));
+  LOG(INFO) << "pg_stat_activity pss_mem_bytes of the sleeping session: " << activity_pss;
+  ASSERT_GT(activity_pss, 0);
+}
+
+TEST_F(PgAshTest, CollectorProgressUnderLoad) {
+  TestCollectorProgressUnderLoad();
+}
+
+TEST_F(PgAshLanesTest, UniqueRpcRequestId) {
+  ASSERT_OK(CheckLanesActive());
+  TestUniqueRpcRequestId();
+}
+
+TEST_F(PgAshLanesTest, CollectorProgressUnderLoad) {
+  ASSERT_OK(CheckLanesActive());
+  TestCollectorProgressUnderLoad();
+}
+
+// A direct call of yb_active_session_history() returns one row per call. Under a LIMIT the backend
+// stops calling it before the last row and stays open; the collector must still store its cycles.
+TEST_F(PgAshTest, PartialFunctionReadDoesNotBlockCollector) {
+  const auto sleeper_pid = ASSERT_RESULT(StartSleepingSession());
+  auto cleanup = ScopeExit([this, sleeper_pid] {
+    WARN_NOT_OK(CancelBackend(sleeper_pid), "cancel sleeper");
+    thread_holder_.Stop();
+  });
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 3, 30s * kTimeMultiplier));
+
+  auto reader = ASSERT_RESULT(Connect());
+  ASSERT_OK(ResultToStatus(reader.Fetch("SELECT yb_active_session_history() LIMIT 1")));
+  const auto read_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(sleeper_pid, read_ms, 5, 10s * kTimeMultiplier));
+  // The reader's backend is still open here.
+  ASSERT_OK(ResultToStatus(reader.FetchRow<int32_t>("SELECT 1")));
+}
+
+// A runtime change of ysql_yb_ash_sample_size resizes the collector's PG sample array, and the
+// reservoir keeps sample_size of the sessions considered, weighted considered / sample_size.
+TEST_F(PgAshTest, SampleSizeRuntimeChange) {
+  constexpr int kSessions = 5;
+  std::vector<int32_t> pids;
+  auto cleanup = ScopeExit([this, &pids] {
+    for (auto pid : pids) {
+      WARN_NOT_OK(CancelBackend(pid), "cancel sleeper");
+    }
+    thread_holder_.Stop();
+  });
+  std::string pid_list;
+  for (int i = 0; i != kSessions; ++i) {
+    pids.push_back(ASSERT_RESULT(StartSleepingSession()));
+    pid_list += (i ? "," : "") + AsString(pids.back());
+  }
+  const auto timeout = 30s * kTimeMultiplier;
+
+  // Per cycle after since_ms: rows of the sleeping sessions, all YSQL rows, and the YSQL rows'
+  // minimum and maximum weight.
+  auto fetch_cycles = [this, &pid_list](int64_t since_ms) {
+    return conn_->FetchRows<int64_t, int64_t, int64_t, double, double>(Format(
+        "SELECT (extract(epoch FROM sample_time) * 1000)::bigint AS t, "
+        "COUNT(*) FILTER (WHERE pid IN ($0)), COUNT(*), "
+        "MIN(sample_weight)::float8, MAX(sample_weight)::float8 "
+        "FROM yb_active_session_history "
+        "WHERE wait_event_component = 'YSQL' AND sample_time > to_timestamp($1 / 1000.0) "
+        "GROUP BY t ORDER BY t", pid_list, since_ms));
+  };
+
+  auto set_sample_size = [this](int sample_size) -> Result<int64_t> {
+    RETURN_NOT_OK(cluster_->SetFlagOnTServers("ysql_yb_ash_sample_size", AsString(sample_size)));
+    return NowMs();
+  };
+
+  // With only the sleeping sessions busy, the last three cycles each keep sample_size of them (all
+  // five at 500), weighted 5 / sample_size (at least 1).
+  auto wait_for_sample_size = [&](int sample_size, int64_t since_ms) -> Status {
+    const int expected_rows = std::min(sample_size, kSessions);
+    const double expected_weight = std::max(1.0, 1.0 * kSessions / sample_size);
+    std::string last_cycles;
+    auto status = WaitFor([&]() -> Result<bool> {
+      const auto cycles = VERIFY_RESULT(fetch_cycles(since_ms));
+      if (cycles.size() < 3) {
+        return false;
+      }
+      last_cycles.clear();
+      bool matches = true;
+      for (auto i = cycles.size() - 3; i != cycles.size(); ++i) {
+        const auto& [t, sleeper_rows, rows, min_weight, max_weight] = cycles[i];
+        last_cycles += Format("{ $0: sleepers $1, rows $2, weight $3-$4 } ",
+                              t, sleeper_rows, rows, min_weight, max_weight);
+        matches = matches && sleeper_rows == expected_rows && rows == expected_rows &&
+                  std::abs(min_weight - expected_weight) < 1e-3 &&
+                  std::abs(max_weight - expected_weight) < 1e-3;
+      }
+      return matches;
+    }, timeout, Format("cycles at sample size $0", sample_size));
+    LOG(INFO) << "Sample size " << sample_size << ": " << last_cycles;
+    return status;
+  };
+
+  const auto start_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitForPidCycles(pids[0], start_ms, 3, timeout));
+
+  // At sample size 1 every session is kept in some cycle: later sessions replace the first one.
+  auto since_ms = ASSERT_RESULT(set_sample_size(1));
+  ASSERT_OK(wait_for_sample_size(1, since_ms));
+  const auto settled_ms = ASSERT_RESULT(NowMs());
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(conn_->FetchRow<int64_t>(Format(
+        "SELECT COUNT(DISTINCT pid) FROM yb_active_session_history "
+        "WHERE pid IN ($0) AND wait_event_component = 'YSQL' "
+        "AND sample_time > to_timestamp($1 / 1000.0)", pid_list, settled_ms))) ==
+        kSessions;
+  }, timeout, "every session sampled at sample size 1"));
+
+  for (int sample_size : {2, 4, 500}) {
+    since_ms = ASSERT_RESULT(set_sample_size(sample_size));
+    ASSERT_OK(wait_for_sample_size(sample_size, since_ms));
+  }
+}
+
+// The view copies the buffer in batches, each under the buffer lock. With small, slow batches the
+// collector overwrites samples the read has not reached yet; those are skipped, so the rows still
+// come back oldest first.
+TEST_F_EX(PgAshTest, BatchedReadSkipsOverwrittenSamples, PgAshSmallBufferTest) {
+  constexpr int kSessions = 5;
+  std::vector<int32_t> pids;
+  auto cleanup = ScopeExit([this, &pids] {
+    for (auto pid : pids) {
+      WARN_NOT_OK(CancelBackend(pid), "cancel sleeper");
+    }
+    thread_holder_.Stop();
+  });
+  for (int i = 0; i != kSessions; ++i) {
+    pids.push_back(ASSERT_RESULT(StartSleepingSession()));
+  }
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    return VERIFY_RESULT(conn_->FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM yb_active_session_history")) ==
+        static_cast<int64_t>(kBufferSamples);
+  }, 30s * kTimeMultiplier, "circular buffer full"));
+
+  // Two samples per batch, one sampling interval or more apart: slower than the collector stores
+  // at least five samples per cycle.
+  auto reader = ASSERT_RESULT(Connect());
+  ASSERT_OK(reader.Execute("SET yb_test_ash_read_batch_size = 2"));
+  ASSERT_OK(reader.ExecuteFormat(
+      "SET yb_test_ash_read_batch_delay_ms = $0", kSamplingIntervalMs * kTimeMultiplier));
+  for (int read = 0; read != 3; ++read) {
+    const auto sample_times = ASSERT_RESULT(reader.FetchRows<int64_t>(
+        "SELECT (extract(epoch FROM sample_time) * 1000000)::bigint "
+        "FROM yb_active_session_history"));
+    LOG(INFO) << "Read " << read << ": " << sample_times.size() << " of " << kBufferSamples
+              << " samples";
+    ASSERT_FALSE(sample_times.empty());
+    for (size_t i = 1; i < sample_times.size(); ++i) {
+      ASSERT_LE(sample_times[i - 1], sample_times[i])
+          << "row " << i << ": " << AsString(sample_times);
+    }
+    // The collector overwrote samples during the read, and they were skipped.
+    ASSERT_LT(sample_times.size(), kBufferSamples);
+  }
 }
 
 } // namespace yb::pgwrapper

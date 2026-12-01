@@ -15,9 +15,14 @@
 #include <sys/socket.h>
 
 #include <atomic>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "yb/ash/ash_fwd.h"
+#include "yb/ash/wait_state_registration.h"
 
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/wire_protocol.h"
@@ -577,6 +582,14 @@ class WaitStateInfo {
     aux_info_.ToPB(pb->mutable_aux_info());
   }
 
+  // Returns predicate(method) for the aux info's method, under the spinlock and without copying
+  // the method. predicate must be short and must not block or allocate.
+  template <class Predicate>
+  bool TestAuxMethod(const Predicate& predicate) const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return predicate(std::string_view(aux_info_.method));
+  }
+
   virtual AshMetadata metadata() EXCLUDES(mutex_) {
     std::lock_guard lock(mutex_);
     return metadata_;
@@ -669,16 +682,53 @@ class ScopedWaitStatus {
   DISALLOW_COPY_AND_ASSIGN(ScopedWaitStatus);
 };
 
-// Used to track wait-states for Flush/Compaction and LocalInboundCalls.
+YB_DEFINE_ENUM(WaitStateTrackerMode, (kSharded)(kLegacySingleShard));
+
+// Wait states that ASH samples outside inbound RPCs: background tasks and PG requests that arrive
+// over shared memory. Track runs per request on the shared-memory path, so entries live in shards,
+// each with its own lock, and no lock or atomic is shared by every tracking thread:
+// - in lane mode, a thread of lane L tracks into lane L's shard;
+// - any other thread tracks into one of a fixed set of hashed shards, picked once per thread.
+// kLegacySingleShard puts every entry in one shard, for comparison with the sharded layout.
+//
+// Lock order: a shard lock is a leaf. Nothing else is locked while it is held, and no callback,
+// RPC, ToPB or WaitStateInfo destructor runs under it, so Track and Reset may run under any other
+// lock. A tracker must outlive every registration it returns; the process-wide trackers below are
+// never destroyed.
 class WaitStateTracker {
  public:
-  void Track(const WaitStateInfoPtr&) EXCLUDES(mutex_);
-  void Untrack(const WaitStateInfoPtr&) EXCLUDES(mutex_);
-  std::vector<yb::ash::WaitStateInfoPtr> GetWaitStates() const EXCLUDES(mutex_);
+  explicit WaitStateTracker(WaitStateTrackerMode mode);
+  ~WaitStateTracker();
+
+  WaitStateTracker(const WaitStateTracker&) = delete;
+  void operator=(const WaitStateTracker&) = delete;
+
+  // wait_state must not be null: a null one is a LOG(DFATAL), and in release builds returns an
+  // empty registration.
+  [[nodiscard]] WaitStateRegistration Track(const WaitStateInfoPtr& wait_state);
+
+  // Not a snapshot across shards, but every entry is in exactly one shard: an entry tracked before
+  // the call and still tracked when it returns is listed once, one untracked before the call is not
+  // listed.
+  std::vector<WaitStateInfoPtr> GetWaitStates() const;
+
+  // Slots ever allocated: the high-water mark of concurrently tracked entries, summed over shards.
+  size_t TEST_NumSlots() const;
+  size_t TEST_NumLaneSlots() const;
+  size_t TEST_NumHashedSlots() const;
+  size_t TEST_NumHashedShards() const;
+
+  // The lane of the lane shard holding registration's entry (the lane count for the spare shard),
+  // nullopt if it is not in a lane shard of this tracker.
+  std::optional<size_t> TEST_LaneShardIndex(const WaitStateRegistration& registration) const;
+
+  // The hashed shard holding registration's entry, nullopt if it is not in a hashed shard of this
+  // tracker.
+  std::optional<size_t> TEST_HashedShardIndex(const WaitStateRegistration& registration) const;
 
  private:
-  mutable std::mutex mutex_;
-  std::unordered_set<yb::ash::WaitStateInfoPtr> entries_ GUARDED_BY(mutex_);
+  class Impl;
+  const std::unique_ptr<Impl> impl_;
 };
 
 struct WaitStateSnapshot {
@@ -696,6 +746,25 @@ WaitStateTracker& SharedMemoryPgPerformTracker();
 WaitStateTracker& SharedMemoryPgAcquireObjectLockTracker();
 WaitStateTracker& XClusterPollerTracker();
 WaitStateTracker& MinRunningHybridTimeTracker();
+
+// A thread's reserved range [next, end) of RPC request ids.
+struct RpcRequestIdBlock {
+  int64_t next = 0;
+  int64_t end = 0;
+};
+
+// Returns the next id of block, after reserving block_size more ids from source if block is used
+// up. With block_size 1 every call is one increment of source.
+int64_t NextRpcRequestId(
+    std::atomic<int64_t>* source, RpcRequestIdBlock* block, int64_t block_size);
+
+constexpr int64_t kPgSharedMemoryRpcRequestIdBlockSize = 1024;
+
+// RPC request id of a PG request that arrives over shared memory. Each thread reserves blocks of
+// kPgSharedMemoryRpcRequestIdBlockSize ids from one process-wide counter, so the ids are unique but
+// neither dense nor ordered across threads. They are a separate id space from the instance ids of
+// inbound calls, which are the RPC request ids of requests that arrive as RPCs.
+int64_t NextPgSharedMemoryRpcRequestId();
 
 bool TEST_ShouldSleepAtWaitCode(WaitStateCode c);
 

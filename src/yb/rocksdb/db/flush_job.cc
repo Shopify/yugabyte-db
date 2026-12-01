@@ -121,18 +121,15 @@ FlushJob::FlushJob(
          .rpc_request_id = job_context_->job_id});
     wait_state_->UpdateAuxInfo({.tablet_id = db_options_.tablet_id, .method = "Flush"});
     SET_WAIT_STATUS_TO(wait_state_, OnCpu_Passive);
-    yb::ash::FlushAndCompactionWaitStatesTracker().Track(wait_state_);
+    wait_state_registration_ =
+        yb::ash::FlushAndCompactionWaitStatesTracker().Track(wait_state_);
   }
   // Update the thread status to indicate flush.
   ReportStartedFlush();
   DEBUG_ONLY_TEST_SYNC_POINT("FlushJob::FlushJob()");
 }
 
-FlushJob::~FlushJob() {
-  if (wait_state_) {
-    yb::ash::FlushAndCompactionWaitStatesTracker().Untrack(wait_state_);
-  }
-}
+FlushJob::~FlushJob() = default;
 
 void FlushJob::ReportStartedFlush() {
   IOSTATS_RESET(bytes_written);

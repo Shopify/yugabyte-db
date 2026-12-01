@@ -254,18 +254,39 @@ void LocalYBInboundCallTracker::CheckTimeouts(ScheduledTaskId task_id, const Sta
   }
 }
 
-Status LocalYBInboundCallTracker::DumpRunningRpcs(
-    const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp) {
-  decltype(calls_being_handled_) active_calls;
+std::vector<LocalYBInboundCallWeakPtr> LocalYBInboundCallTracker::SnapshotCalls() {
+  size_t size;
   {
     std::lock_guard lg(lock_);
-    active_calls = calls_being_handled_;
+    size = calls_being_handled_.size();
   }
+  std::vector<LocalYBInboundCallWeakPtr> result;
+  result.reserve(size);
+  {
+    std::lock_guard lg(lock_);
+    for (const auto& [_, weak_call] : calls_being_handled_) {
+      result.push_back(weak_call);
+    }
+  }
+  return result;
+}
+
+void LocalYBInboundCallTracker::VisitCalls(const InboundCallVisitor& visitor) {
+  for (const auto& weak_call : SnapshotCalls()) {
+    if (auto call = weak_call.lock()) {
+      visitor(*call);
+    }
+  }
+}
+
+Status LocalYBInboundCallTracker::DumpRunningRpcs(
+    const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp) {
+  const auto active_calls = SnapshotCalls();
   auto* local_calls = resp->mutable_local_calls();
   local_calls->set_remote_ip("local calls");
   local_calls->set_state(RpcConnectionPB::StateType::RpcConnectionPB_StateType_OPEN);
   local_calls->mutable_calls_in_flight()->Reserve(yb::narrow_cast<int>(active_calls.size()));
-  for (const auto& [_, weak_call] : active_calls) {
+  for (const auto& weak_call : active_calls) {
     if (auto ptr = weak_call.lock()) {
       ptr->DumpPB(req, local_calls->add_calls_in_flight());
     }

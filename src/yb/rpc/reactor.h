@@ -60,6 +60,7 @@
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/macros.h"
 
+#include "yb/rpc/connection_context.h"
 #include "yb/rpc/outbound_call.h"
 #include "yb/rpc/reactor_task.h"
 #include "yb/rpc/reactor_thread_role.h"
@@ -187,6 +188,10 @@ class Reactor {
   Status DumpRunningRpcs(
       const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp)
       EXCLUDES_REACTOR_THREAD;
+
+  // Calls visitor for each inbound call in flight on this reactor's server connections, in the
+  // order DumpRunningRpcs lists them. Client connections are not visited.
+  void VisitServerCallsInFlight(const InboundCallVisitor& visitor) ON_REACTOR_THREAD;
 
   // Causes AsyncHandler() to be called on the reactor thread. We should never need to call this
   // function from the reactor thread.

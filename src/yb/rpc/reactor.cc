@@ -515,6 +515,12 @@ Status Reactor::DumpRunningRpcs(const DumpRunningRpcsRequestPB& req,
   }, SOURCE_LOCATION());
 }
 
+void Reactor::VisitServerCallsInFlight(const InboundCallVisitor& visitor) {
+  for (const ConnectionPtr& conn : server_conns_) {
+    conn->VisitInboundCallsInFlight(visitor);
+  }
+}
+
 void Reactor::WakeThread() {
   async_.send();
 }

@@ -14,6 +14,7 @@
 #include <string>
 
 #include "yb/ash/ash_fwd.h"
+#include "yb/ash/wait_state_registration.h"
 #include "yb/cdc/cdc_types.h"
 #include "yb/tserver/xcluster_async_executor.h"
 #include "yb/tserver/xcluster_ddl_queue_handler.h"
@@ -240,6 +241,7 @@ class XClusterPoller : public XClusterAsyncExecutor {
   PollStatsHistory poll_stats_history_;
 
   ash::WaitStateInfoPtr wait_state_;
+  ash::WaitStateRegistration wait_state_registration_;
 };
 
 } // namespace tserver

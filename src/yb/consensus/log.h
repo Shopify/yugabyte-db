@@ -45,6 +45,7 @@
 #include <boost/atomic.hpp>
 
 #include "yb/ash/ash_fwd.h"
+#include "yb/ash/wait_state_registration.h"
 
 #include "yb/common/common_fwd.h"
 #include "yb/common/hybrid_time.h"
@@ -907,6 +908,7 @@ class Log : public RefCountedThreadSafe<Log> {
   PreLogRolloverCallback pre_log_rollover_callback_;
 
   const yb::ash::WaitStateInfoPtr background_synchronizer_wait_state_;
+  yb::ash::WaitStateRegistration background_synchronizer_wait_state_registration_;
 
   // Initialised during tablet bootstrap to TabletPeer::GetMinStartHTRunningTxnsOrLeaderSafeTime.
   // The callback guarantees that value returned would be a 'valid' Hybrid time.

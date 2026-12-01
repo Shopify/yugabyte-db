@@ -641,7 +641,8 @@ each write. With lanes on, the state the write path updates per operation is sha
 batched, as below; the rest is listed with the reason, as the starting point for profiling on
 multi-L3 hardware. A new cross-lane write on the write path is a bug: shard it, or list it here with
 the reason. With lanes off none of this allocates anything: each sharded object checks one
-pointer, lane count or batch size and takes its unsharded path.
+pointer, lane count or batch size and takes its unsharded path. The ASH wait-state trackers are the
+exception: their hashed shards also serve lanes off, so they exist from when the tracker is built.
 
 **Mechanism.** `LaneSharded<T>` (`util/lanes.h`) holds one cache-line-aligned slot per lane plus a
 spare, sized by the lane count when its owner allocates it, which the owner does only in lane mode,
@@ -727,8 +728,8 @@ queue.
 **RPC calls.** A laned messenger takes the per-call operation counter of `Messenger::Handle` from
 the calling thread's lane (`RpcServicesCounter`), and tracks local calls in their lane's
 `LocalYBInboundCallTracker`; unlaned threads and calls keep the messenger's own. Shutdown disables
-and drains every counter before shutting services down, and `DumpRunningRpcs` lists the local calls
-of every tracker.
+and drains every counter before shutting services down, and `DumpRunningRpcs` and `VisitLocalCalls`
+(ASH collection) list the local calls of every tracker.
 
 **Client RPC registries.** `rpc::LaneShardedRpcs` gives the client (`YBClient::Data::rpcs_`: master
 RPCs and meta cache lookups) and the transaction manager (heartbeat, commit and abort RPCs) one
@@ -738,6 +739,16 @@ keeps that registry for the handle, whichever thread later unregisters or aborts
 created, and the leader master determination uses the unlaned one. Shutdown and abort walk every
 registry. Tablet-side registries (a tablet's transaction participant and coordinator) belong to one
 tablet and stay as they are; the single-shard write path registers in none.
+
+**ASH wait-state trackers.** Each `ash::WaitStateTracker` has a shard per lane, allocated by its
+first lane-mode `Track`, plus fixed hashed shards for unlaned threads, lanes beyond that count and
+lanes off. The shared-memory Perform tracker, written twice per request by the session's exchange
+worker, thus takes only its lane's shard lock. An entry is untracked by whichever thread releases
+its registration; for the min-running check's status callback and for log shutdown that can be
+another lane's thread, which is rare and correct under the shard lock. The ASH RPC request ids of
+shared-memory requests, a separate id space from inbound call instance ids, come from per-thread
+blocks of 1024, so their shared counter is written once per block. See
+[Wait-state trackers](ysql-ash-collection.md#wait-state-trackers).
 
 **Metrics.** Server-level metrics updated per operation on the write path get per-lane cells
 (`EnableLaneCells`) in lane mode; a thread with a lane writes its lane's cell and readers combine

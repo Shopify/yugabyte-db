@@ -43,6 +43,12 @@ void ConnectionContextWithQueue::DumpPB(const DumpRunningRpcsRequestPB& req,
   }
 }
 
+void ConnectionContextWithQueue::VisitCallsInFlight(const InboundCallVisitor& visitor) {
+  for (auto& call : calls_queue_) {
+    visitor(*call);
+  }
+}
+
 bool ConnectionContextWithQueue::Idle(std::string* reason_not_idle) {
   if (calls_queue_.empty()) {
     return true;

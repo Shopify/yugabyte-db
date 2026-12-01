@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <ev++.h>
 
 #include "yb/rpc/rpc_fwd.h"
@@ -30,6 +32,11 @@ class MemTracker;
 namespace rpc {
 
 typedef std::function<void()> IdleListener;
+
+// Called for each inbound call of a walk over calls in flight, on the thread that owns them (the
+// reactor thread for a connection). It must not block, and must not keep the reference past
+// returning.
+using InboundCallVisitor = std::function<void(InboundCall&)>;
 
 struct ProcessCallsResult {
   size_t consumed = 0;
@@ -54,6 +61,10 @@ class ConnectionContext {
   // Dump information about status of this connection context to protobuf.
   virtual void DumpPB(const DumpRunningRpcsRequestPB& req, RpcConnectionPB* resp)
       ON_REACTOR_THREAD = 0;
+
+  // Calls visitor for each inbound call this context is handling, in the order DumpPB lists them.
+  // Contexts that never hold inbound calls keep the default.
+  virtual void VisitCallsInFlight(const InboundCallVisitor& visitor) ON_REACTOR_THREAD {}
 
   // Checks whether this connection context is idle.
   // If reason is supplied, then human-readable description of why the context is not idle is

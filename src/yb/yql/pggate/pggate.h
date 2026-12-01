@@ -915,7 +915,8 @@ class PgApiImpl {
   void ClearExportedTxnSnapshots();
 
   Result<tserver::PgYCQLStatementStatsResponsePB> YCQLStatementStats();
-  Result<tserver::PgActiveSessionHistoryResponsePB> ActiveSessionHistory();
+  Result<tserver::PgActiveSessionHistoryResponsePB> ActiveSessionHistory(
+      CoarseTimePoint deadline);
 
   Result<tserver::PgTabletsMetadataResponsePB> TabletsMetadata(bool local_only);
 

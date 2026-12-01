@@ -56,6 +56,9 @@ extern bool yb_enable_ash;
 extern int	yb_ash_circular_buffer_size;
 extern int	yb_ash_sampling_interval_ms;
 extern int	yb_ash_sample_size;
+extern int	yb_ash_tserver_fetch_timeout_ms;
+extern int	yb_test_ash_read_batch_size;
+extern int	yb_test_ash_read_batch_delay_ms;
 
 typedef bool (*YbAshTrackNestedQueries) (void);
 extern YbAshTrackNestedQueries yb_ash_track_nested_queries;
@@ -70,13 +73,8 @@ extern void YbAshInit(void);
 extern void YbAshSetDatabaseId(Oid database_id);
 extern bool YbAshShouldIgnoreWaitEvent(uint32 wait_event_info);
 
-extern void YbAshMaybeIncludeSample(PGPROC *proc, int num_procs,
-									TimestampTz sample_time,
-									int *samples_considered);
-extern void YbAshStoreSample(PGPROC *proc, const YbcWaitEventInfo *info,
-							 TimestampTz sample_time,
-							 int index);
-extern void YbAshFillSampleWeight(int samples_considered);
+extern void YbAshMaybeIncludeSample(PGPROC *proc, int *samples_considered,
+									int *samples_selected);
 
 extern bool yb_ash_circular_buffer_size_check_hook(int *newval,
 												   void **extra,

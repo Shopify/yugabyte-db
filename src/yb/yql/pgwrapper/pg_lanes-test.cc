@@ -27,6 +27,8 @@
 
 #include <gtest/gtest.h>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/consensus/raft_consensus.h"
 
 #include "yb/integration-tests/mini_cluster.h"
@@ -451,6 +453,31 @@ TEST_F(PgLanesSingleServerTest, LocalCallCrossings) {
     ASSERT_EQ(delta.total_crossings(), 2 * kOps) << delta.ToString();
     ASSERT_EQ(delta.entries_from_unlaned, 0) << delta.ToString();
   }
+}
+
+// Requests over shared memory are tracked for ASH by the session's exchange worker, which runs in
+// the session's lane, so they land in the Perform tracker's lane shards.
+TEST_F(PgLanesSingleServerTest, AshPerformTracksIntoLaneShards) {
+  constexpr int kConnections = 4;
+  constexpr int kOpsPerConnection = 100;
+  auto setup = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  std::vector<PGConn> conns;
+  for (int i = 0; i != kConnections; ++i) {
+    conns.push_back(ASSERT_RESULT(Connect()));
+  }
+  int key = 0;
+  for (int i = 0; i != kOpsPerConnection; ++i) {
+    for (auto& conn : conns) {
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, $0)", key));
+      ASSERT_OK(conn.FetchRow<int32_t>(Format("SELECT v FROM t WHERE k = $0", key)));
+      ++key;
+    }
+  }
+  const auto& tracker = ash::SharedMemoryPgPerformTracker();
+  LOG(INFO) << "Perform tracker slots: lane " << tracker.TEST_NumLaneSlots() << ", hashed "
+            << tracker.TEST_NumHashedSlots();
+  ASSERT_GT(tracker.TEST_NumLaneSlots(), 0);
 }
 
 // Each lane's exchange pool keeps a persistent worker. A lane whose sessions have all ended then

@@ -15,12 +15,21 @@
 
 #include <arpa/inet.h>
 
+#include <algorithm>
+#include <bit>
+#include <mutex>
+
 #include "yb/common/common.messages.h"
 #include "yb/common/common.pb.h"
 
+#include "yb/gutil/casts.h"
+#include "yb/gutil/sysinfo.h"
+
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/format.h"
+#include "yb/util/lanes.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/tostring.h"
 #include "yb/util/trace.h"
@@ -40,6 +49,19 @@ DEPRECATE_FLAG(int32, ysql_yb_ash_sampling_interval, "2024_03");
 
 DEFINE_RUNTIME_PG_FLAG(int32, yb_ash_sample_size, 500,
     "Number of samples captured from each component per sampling event");
+
+DEFINE_RUNTIME_PG_FLAG(int32, yb_ash_tserver_fetch_timeout_ms, 5000,
+    "Timeout (in milliseconds) of the ASH collector's fetch of TServer samples. A cycle whose "
+    "fetch fails or times out stores no TServer samples, but still stores its YSQL samples. "
+    "Also bounds how long the TServer waits for its reactors when a caller sets no deadline.");
+DEFINE_validator(ysql_yb_ash_tserver_fetch_timeout_ms, FLAG_GT_VALUE_VALIDATOR(0));
+
+DEFINE_NON_RUNTIME_bool(ash_use_legacy_wait_state_tracker, false,
+    "Diagnostic for comparing ASH tracking overhead within one build: every ASH wait state tracker "
+    "uses a single locked shard, and PG requests over shared memory take their RPC request ids "
+    "from one shared counter, one increment per request. To be removed once that comparison has "
+    "been made on large hosts.");
+TAG_FLAG(ash_use_legacy_wait_state_tracker, hidden);
 
 DEFINE_test_flag(bool, export_wait_state_names, yb::kIsDebug,
     "Exports wait-state name as a human understandable string.");
@@ -173,7 +195,7 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kWriteSysCatalogSnapshotToDisk:
       return "Writing initial sys catalog snapshot during initdb.";
     case WaitStateCode::kDumpRunningRpc_WaitOnReactor:
-      return "DumpRunningRpcs is waiting on reactor threads.";
+      return "Waiting on reactor threads to list in-flight RPCs.";
     case WaitStateCode::kConflictResolution_ResolveConflicts:
       return "A read/write rpc is waiting to identify conflicting transactions.";
     case WaitStateCode::kConflictResolution_WaitOnConflictingTxns:
@@ -600,19 +622,247 @@ ScopedWaitStatus::~ScopedWaitStatus() {
   MaybeSleepForTests(wait_state.get(), prev_code_);
 }
 
-void WaitStateTracker::Track(const yb::ash::WaitStateInfoPtr& wait_state_ptr) {
-  std::lock_guard lock(mutex_);
-  entries_.emplace(wait_state_ptr);
+// One lock and its entries. Slots are reused through the free list, so in steady state neither
+// tracking nor untracking allocates, and the vectors grow only to the shard's high-water mark.
+class alignas(CACHELINE_SIZE) WaitStateTrackerShard {
+ public:
+  uint32_t Add(const WaitStateInfoPtr& wait_state) {
+    std::lock_guard lock(mutex_);
+    num_live_.store(num_live_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    if (!free_slots_.empty()) {
+      auto slot = free_slots_.back();
+      free_slots_.pop_back();
+      slots_[slot] = wait_state;
+      return slot;
+    }
+    slots_.push_back(wait_state);
+    return narrow_cast<uint32_t>(slots_.size() - 1);
+  }
+
+  void Remove(uint32_t slot) {
+    // Dropped after the lock is released: this may be the last reference.
+    WaitStateInfoPtr removed;
+    {
+      std::lock_guard lock(mutex_);
+      if (slot < slots_.size() && slots_[slot]) {
+        removed = std::move(slots_[slot]);
+        free_slots_.push_back(slot);
+        num_live_.store(num_live_.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+      }
+    }
+    LOG_IF(DFATAL, !removed) << "Untracking free wait state tracker slot " << slot;
+  }
+
+  void AppendTo(std::vector<WaitStateInfoPtr>* out) const {
+    std::lock_guard lock(mutex_);
+    for (const auto& wait_state : slots_) {
+      if (wait_state) {
+        out->push_back(wait_state);
+      }
+    }
+  }
+
+  // Written only under mutex_ and read without it, so that GetWaitStates can size its result
+  // before taking any shard lock without a racy read of slots_. Only this shard's writers write
+  // it, so it adds no write shared between shards.
+  size_t NumLiveHint() const {
+    return num_live_.load(std::memory_order_relaxed);
+  }
+
+  size_t NumSlots() const {
+    std::lock_guard lock(mutex_);
+    return slots_.size();
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<WaitStateInfoPtr> slots_ GUARDED_BY(mutex_);
+  std::vector<uint32_t> free_slots_ GUARDED_BY(mutex_);
+  std::atomic<size_t> num_live_{0};
+};
+
+void WaitStateRegistration::Untrack() {
+  std::exchange(shard_, nullptr)->Remove(slot_);
 }
 
-void WaitStateTracker::Untrack(const yb::ash::WaitStateInfoPtr& ptr) {
-  std::lock_guard lock(mutex_);
-  entries_.erase(ptr);
+namespace {
+
+size_t NumHashedShards(WaitStateTrackerMode mode) {
+  if (mode == WaitStateTrackerMode::kLegacySingleShard) {
+    return 1;
+  }
+  const auto per_8_cpus = static_cast<size_t>(std::max(base::NumCPUs() / 8, 1));
+  return std::clamp<size_t>(std::bit_ceil(per_8_cpus), 8, 64);
 }
 
-std::vector<yb::ash::WaitStateInfoPtr> WaitStateTracker::GetWaitStates() const {
-  std::lock_guard lock(mutex_);
-  return {entries_.begin(), entries_.end()};
+// Taken once per thread, so a thread keeps its hashed shard and threads are spread round robin.
+std::atomic<uint32_t> next_thread_hashed_shard_index{0};
+
+uint32_t ThisThreadHashedShardIndex() {
+  thread_local const uint32_t index =
+      next_thread_hashed_shard_index.fetch_add(1, std::memory_order_relaxed);
+  return index;
+}
+
+} // namespace
+
+class WaitStateTracker::Impl {
+ public:
+  explicit Impl(WaitStateTrackerMode mode)
+      : mode_(mode),
+        num_hashed_shards_(NumHashedShards(mode)),
+        hashed_shards_(new WaitStateTrackerShard[num_hashed_shards_]) {
+    DCHECK(std::has_single_bit(num_hashed_shards_));
+  }
+
+  ~Impl() {
+    ForEachShard([](const WaitStateTrackerShard& shard) {
+      DCHECK_EQ(shard.NumLiveHint(), 0) << "Wait state tracker destroyed with tracked entries";
+    });
+  }
+
+  WaitStateTrackerShard& SelectShard() {
+    if (mode_ == WaitStateTrackerMode::kSharded && LaneModeActive()) {
+      // Allocate takes a process-wide mutex on every call, so it is called only until the lane
+      // shards exist. The first lane-mode Track fixes the lane count: LaneLocal() returns nullptr
+      // for a lane at or above it (and for an unlaned thread), which then uses a hashed shard.
+      if (PREDICT_FALSE(!lane_shards_.allocated())) {
+        lane_shards_.Allocate(GetLaneTopology().num_lanes());
+      }
+      if (auto* shard = lane_shards_.LaneLocal()) {
+        return *shard;
+      }
+    }
+    return hashed_shards_[ThisThreadHashedShardIndex() & (num_hashed_shards_ - 1)];
+  }
+
+  // Lane shards first, every one including the spare, then hashed shards. Lane shards are visited
+  // whenever they exist, even if lane mode has been turned off since.
+  template <class F>
+  void ForEachShard(const F& f) const {
+    lane_shards_.ForEach(f);
+    for (size_t i = 0; i != num_hashed_shards_; ++i) {
+      f(hashed_shards_[i]);
+    }
+  }
+
+  size_t NumLaneSlots() const {
+    size_t result = 0;
+    lane_shards_.ForEach([&result](const WaitStateTrackerShard& shard) {
+      result += shard.NumSlots();
+    });
+    return result;
+  }
+
+  size_t NumHashedSlots() const {
+    size_t result = 0;
+    for (size_t i = 0; i != num_hashed_shards_; ++i) {
+      result += hashed_shards_[i].NumSlots();
+    }
+    return result;
+  }
+
+  size_t num_hashed_shards() const {
+    return num_hashed_shards_;
+  }
+
+  std::optional<size_t> LaneShardIndex(const WaitStateTrackerShard* shard) const {
+    const auto num_lanes = lane_shards_.num_lanes();
+    for (size_t lane = 0; shard && lane_shards_.allocated() && lane <= num_lanes; ++lane) {
+      if (lane_shards_.Get(narrow_cast<LaneId>(lane)) == shard) {
+        return lane;
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::optional<size_t> HashedShardIndex(const WaitStateTrackerShard* shard) const {
+    for (size_t i = 0; shard && i != num_hashed_shards_; ++i) {
+      if (&hashed_shards_[i] == shard) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
+ private:
+  const WaitStateTrackerMode mode_;
+  const size_t num_hashed_shards_;
+  // Neither kind of shard is freed while the tracker lives, which registrations rely on.
+  const std::unique_ptr<WaitStateTrackerShard[]> hashed_shards_;
+  LaneSharded<WaitStateTrackerShard> lane_shards_;
+};
+
+WaitStateTracker::WaitStateTracker(WaitStateTrackerMode mode)
+    : impl_(std::make_unique<Impl>(mode)) {}
+
+WaitStateTracker::~WaitStateTracker() = default;
+
+WaitStateRegistration WaitStateTracker::Track(const WaitStateInfoPtr& wait_state) {
+  if (!wait_state) {
+    LOG(DFATAL) << "Tracking a null wait state";
+    return WaitStateRegistration();
+  }
+  auto& shard = impl_->SelectShard();
+  return WaitStateRegistration(&shard, shard.Add(wait_state));
+}
+
+std::vector<WaitStateInfoPtr> WaitStateTracker::GetWaitStates() const {
+  size_t size_hint = 0;
+  impl_->ForEachShard([&size_hint](const WaitStateTrackerShard& shard) {
+    size_hint += shard.NumLiveHint();
+  });
+  std::vector<WaitStateInfoPtr> result;
+  result.reserve(size_hint);
+  impl_->ForEachShard([&result](const WaitStateTrackerShard& shard) {
+    shard.AppendTo(&result);
+  });
+  return result;
+}
+
+size_t WaitStateTracker::TEST_NumSlots() const {
+  return TEST_NumLaneSlots() + TEST_NumHashedSlots();
+}
+
+size_t WaitStateTracker::TEST_NumLaneSlots() const {
+  return impl_->NumLaneSlots();
+}
+
+size_t WaitStateTracker::TEST_NumHashedSlots() const {
+  return impl_->NumHashedSlots();
+}
+
+size_t WaitStateTracker::TEST_NumHashedShards() const {
+  return impl_->num_hashed_shards();
+}
+
+std::optional<size_t> WaitStateTracker::TEST_LaneShardIndex(
+    const WaitStateRegistration& registration) const {
+  return impl_->LaneShardIndex(registration.TEST_shard());
+}
+
+std::optional<size_t> WaitStateTracker::TEST_HashedShardIndex(
+    const WaitStateRegistration& registration) const {
+  return impl_->HashedShardIndex(registration.TEST_shard());
+}
+
+int64_t NextRpcRequestId(
+    std::atomic<int64_t>* source, RpcRequestIdBlock* block, int64_t block_size) {
+  DCHECK_GT(block_size, 0);
+  if (block->next == block->end) {
+    block->next = source->fetch_add(block_size, std::memory_order_relaxed);
+    block->end = block->next + block_size;
+  }
+  return block->next++;
+}
+
+int64_t NextPgSharedMemoryRpcRequestId() {
+  static std::atomic<int64_t> next_id{0};
+  // Legacy mode reserves one id at a time: one shared increment per request.
+  static const int64_t block_size =
+      FLAGS_ash_use_legacy_wait_state_tracker ? 1 : kPgSharedMemoryRpcRequestIdBlockSize;
+  thread_local RpcRequestIdBlock block;
+  return NextRpcRequestId(&next_id, &block, block_size);
 }
 
 WaitStateType GetWaitStateType(WaitStateCode code) {
@@ -837,37 +1087,44 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
 
 namespace {
 
-WaitStateTracker flush_and_compaction_wait_states_tracker;
-WaitStateTracker raft_log_appender_wait_states_tracker;
-WaitStateTracker pg_shared_memory_perform_tracker;
-WaitStateTracker pg_shared_memory_acquire_object_lock_tracker;
-WaitStateTracker xcluster_poller_tracker;
-WaitStateTracker min_running_hybrid_time_tracker;
+WaitStateTracker* NewTrackerFromFlags() {
+  return new WaitStateTracker(
+      FLAGS_ash_use_legacy_wait_state_tracker ? WaitStateTrackerMode::kLegacySingleShard
+                                              : WaitStateTrackerMode::kSharded);
+}
 
 }  // namespace
 
+// Never destroyed, so that a registration released during shutdown, after static destructors have
+// started, still finds its tracker.
 WaitStateTracker& FlushAndCompactionWaitStatesTracker() {
-  return flush_and_compaction_wait_states_tracker;
+  static auto* tracker = NewTrackerFromFlags();
+  return *tracker;
 }
 
 WaitStateTracker& RaftLogWaitStatesTracker() {
-  return raft_log_appender_wait_states_tracker;
+  static auto* tracker = NewTrackerFromFlags();
+  return *tracker;
 }
 
 WaitStateTracker& SharedMemoryPgPerformTracker() {
-  return pg_shared_memory_perform_tracker;
+  static auto* tracker = NewTrackerFromFlags();
+  return *tracker;
 }
 
 WaitStateTracker& SharedMemoryPgAcquireObjectLockTracker() {
-  return pg_shared_memory_acquire_object_lock_tracker;
+  static auto* tracker = NewTrackerFromFlags();
+  return *tracker;
 }
 
 WaitStateTracker& XClusterPollerTracker() {
-  return xcluster_poller_tracker;
+  static auto* tracker = NewTrackerFromFlags();
+  return *tracker;
 }
 
 WaitStateTracker& MinRunningHybridTimeTracker() {
-  return min_running_hybrid_time_tracker;
+  static auto* tracker = NewTrackerFromFlags();
+  return *tracker;
 }
 
 }  // namespace yb::ash

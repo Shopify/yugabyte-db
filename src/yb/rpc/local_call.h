@@ -16,6 +16,7 @@
 #pragma once
 
 #include <set>
+#include <vector>
 
 #include "yb/gutil/casts.h"
 
@@ -189,9 +190,17 @@ class LocalYBInboundCallTracker : public InboundCall::CallProcessedListener {
 
   void Enqueue(const LocalYBInboundCallPtr& call) EXCLUDES(lock_);
   void CallProcessed(InboundCall* call) override EXCLUDES(lock_);
-  Status DumpRunningRpcs(const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp);
+  Status DumpRunningRpcs(const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp)
+      EXCLUDES(lock_);
+
+  // Calls visitor on the calling thread for each call being handled.
+  void VisitCalls(const InboundCallVisitor& visitor) EXCLUDES(lock_);
 
  private:
+  // Every local call takes lock_ twice, so it is held only to copy the weak pointers: the vector
+  // is reserved before taking it, and the pointers are locked by the caller after releasing it.
+  std::vector<LocalYBInboundCallWeakPtr> SnapshotCalls() EXCLUDES(lock_);
+
   void ScheduleTimeoutCheck(CoarseTimePoint deadline) REQUIRES(lock_);
   void CheckTimeouts(ScheduledTaskId task_id, const Status& status) EXCLUDES(lock_);
 

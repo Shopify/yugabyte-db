@@ -29,7 +29,6 @@
 extern "C" {
 #endif
 
-typedef void (*YbcAshAcquireBufferLock)(bool);
 typedef YbcAshSample* (*YbcAshGetNextCircularBufferSlot)();
 typedef const YbcPgTypeEntity* (*YbcTypeEntityProvider)(int, YbcPgOid);
 typedef void (*YbcGetTableKeyRangesCallback)(void*, const char*, size_t);
@@ -1117,10 +1116,17 @@ YbcStatus YBCGetNewObjectId(YbcPgOid db_oid, YbcPgOid* new_oid);
 
 YbcStatus YBCYcqlStatementStats(YbcYCQLStatementStats** stats, size_t* num_stats);
 
-// Active Session History
-void YBCStoreTServerAshSamples(
-    YbcAshAcquireBufferLock acquire_cb_lock_fn, YbcAshGetNextCircularBufferSlot get_cb_slot_fn,
-    uint64_t sample_time);
+// Active Session History. The ASH collector fetches the local TServer's samples into a buffer
+// owned by pggate, holding no lock, then copies them into the circular buffer under its lock.
+// The buffer is not thread-safe: only the collector, which is single-threaded, may use these.
+//
+// Fetches with an RPC timeout of timeout_ms, stamping every sample with sample_time. On failure
+// the buffer is empty and *error_message points to the status text, valid until the next fetch.
+YbcAshFetchResult YBCFetchTServerAshSamples(
+    uint64_t sample_time, int timeout_ms, const char** error_message);
+
+// Copies the fetched samples into the slots get_cb_slot_fn returns, then empties the buffer.
+void YBCCopyFetchedTServerAshSamples(YbcAshGetNextCircularBufferSlot get_cb_slot_fn);
 
 YbcStatus YBCLocalTablets(YbcPgLocalTabletsDescriptor** tablets, size_t* count);
 

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "yb/ash/ash_fwd.h"
+#include "yb/ash/wait_state_registration.h"
 
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/db/column_family.h"
@@ -117,6 +118,7 @@ class FlushJob {
   const FlushReason flush_reason_;
   EventLogger* event_logger_;
   yb::ash::WaitStateInfoPtr wait_state_;
+  yb::ash::WaitStateRegistration wait_state_registration_;
   TableProperties table_properties_;
   bool picked_memtables_ = false;
 };

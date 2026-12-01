@@ -58,6 +58,7 @@
 
 #include "yb/gutil/ref_counted.h"
 
+#include "yb/rpc/connection_context.h"
 #include "yb/rpc/connection_id.h"
 #include "yb/rpc/rpc_fwd.h"
 #include "yb/rpc/stream.h"
@@ -186,6 +187,10 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   Reactor* reactor() const { return reactor_; }
 
   Status DumpPB(const DumpRunningRpcsRequestPB& req, RpcConnectionPB* resp) ON_REACTOR_THREAD;
+
+  // Calls visitor for each inbound call in flight. Server connections only: the context of a
+  // client connection holds no inbound calls.
+  void VisitInboundCallsInFlight(const InboundCallVisitor& visitor) ON_REACTOR_THREAD;
 
   // Do appropriate actions after adding outbound call. If the connection is shutting down,
   // returns the connection's shutdown status.

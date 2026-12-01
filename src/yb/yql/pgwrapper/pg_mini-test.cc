@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/client/client.h"
 #include "yb/client/schema.h"
 #include "yb/client/table_creator.h"
@@ -168,6 +170,8 @@ DECLARE_uint64(max_clock_skew_usec);
 DECLARE_uint64(pg_client_heartbeat_interval_ms);
 DECLARE_uint64(pg_client_session_expiration_ms);
 DECLARE_uint64(rpc_max_message_size);
+DECLARE_uint64(transaction_min_running_check_delay_ms);
+DECLARE_uint64(transaction_min_running_check_interval_ms);
 DECLARE_bool(ysql_enable_relcache_init_optimization);
 
 METRIC_DECLARE_entity(tablet);
@@ -603,6 +607,83 @@ TEST_F(PgMiniTest, Simple) {
 
   auto value = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT value FROM t WHERE key = 1"));
   ASSERT_EQ(value, "hello");
+}
+
+namespace {
+
+// Sum of the slot high-water marks of every ASH wait-state tracker in the process.
+size_t AshTrackerSlots() {
+  return ash::SharedMemoryPgPerformTracker().TEST_NumSlots() +
+         ash::SharedMemoryPgAcquireObjectLockTracker().TEST_NumSlots() +
+         ash::FlushAndCompactionWaitStatesTracker().TEST_NumSlots() +
+         ash::RaftLogWaitStatesTracker().TEST_NumSlots() +
+         ash::XClusterPollerTracker().TEST_NumSlots() +
+         ash::MinRunningHybridTimeTracker().TEST_NumSlots();
+}
+
+} // namespace
+
+// Runs the transaction participants' min-running check often, which tracks its status request for
+// ASH when a wait state exists.
+class PgMiniAshTest : public PgMiniTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ash) = AshEnabled();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_min_running_check_delay_ms) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_min_running_check_interval_ms) = 10;
+    PgMiniTest::SetUp();
+  }
+
+  virtual bool AshEnabled() const = 0;
+
+  // Commits transactions on a single-tablet table while an older transaction on it stays open, so
+  // that applying them runs the min-running check against the open one.
+  void RunWorkloadWithOpenTransaction() {
+    constexpr int kTransactions = 200;
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+    auto open_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(open_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(open_conn.Execute("INSERT INTO t VALUES (0, 0)"));
+    for (int i = 1; i <= kTransactions; ++i) {
+      ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, $0)", i));
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, $0)", kTransactions + i));
+      ASSERT_OK(conn.CommitTransaction());
+    }
+    ASSERT_OK(open_conn.CommitTransaction());
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t")),
+              2 * kTransactions + 1);
+  }
+};
+
+class PgMiniAshOffTest : public PgMiniAshTest {
+ protected:
+  bool AshEnabled() const override { return false; }
+};
+
+class PgMiniAshOnTest : public PgMiniAshTest {
+ protected:
+  bool AshEnabled() const override { return true; }
+};
+
+// With ASH off no wait state exists, so no tracker gets an entry. A call site that tracked anyway
+// would pass a null wait state, which allocates no slot in release builds but logs.
+// AshOnTracksPerform shows that the same workload runs the min-running check.
+TEST_F_EX(PgMiniTest, AshOffTracksNothing, PgMiniAshOffTest) {
+  StringWaiterLogSink null_track_log("Tracking a null wait state");
+  RunWorkloadWithOpenTransaction();
+  ASSERT_EQ(null_track_log.GetEventCount(), 0);
+  ASSERT_EQ(AshTrackerSlots(), 0U);
+}
+
+TEST_F_EX(PgMiniTest, AshOnTracksPerform, PgMiniAshOnTest) {
+  RunWorkloadWithOpenTransaction();
+  LOG(INFO) << "Perform tracker slots: " << ash::SharedMemoryPgPerformTracker().TEST_NumSlots()
+            << ", min-running tracker slots: "
+            << ash::MinRunningHybridTimeTracker().TEST_NumSlots();
+  ASSERT_GT(ash::SharedMemoryPgPerformTracker().TEST_NumSlots(), 0U);
+  ASSERT_GT(ash::MinRunningHybridTimeTracker().TEST_NumSlots(), 0U);
 }
 
 class PgMiniLanesTest : public PgMiniTest {

@@ -157,16 +157,13 @@ XClusterPoller::XClusterPoller(
     }
     ASH_ENABLE_CONCURRENT_UPDATES_FOR(wait_state_);
     SET_WAIT_STATUS_TO(wait_state_, Idle);
-    ash::XClusterPollerTracker().Track(wait_state_);
+    wait_state_registration_ = ash::XClusterPollerTracker().Track(wait_state_);
   }
 }
 
 XClusterPoller::~XClusterPoller() {
   VLOG_WITH_PREFIX(1) << "Destroying XClusterPoller";
   DCHECK(shutdown_);
-  if (wait_state_) {
-    ash::XClusterPollerTracker().Untrack(wait_state_);
-  }
 }
 
 void XClusterPoller::Init(

@@ -38,6 +38,7 @@ To configure ASH, you can set the following YB-TServer flags for each node of yo
 | ysql_yb_ash_circular_buffer_size | Size (in KiB) of circular buffer where the samples are stored. <br> Defaults:<ul><li>32768 (32 MiB) for 1-2 cores</li><li>65536 (64 MiB) for 3-4 cores</li><li>131072 (128 MiB) for 5-8 cores</li><li>262144 (256 MiB) for 9-16 cores</li><li>524288 (512 MiB) for 17-32 cores</li><li>1048576 (1024 MiB) for more than 32 cores</li></ul> Changing this flag requires a TServer restart. |
 | ysql_yb_ash_sampling_interval_ms | Sampling interval (in milliseconds). Changing this flag doesn't require a TServer restart. Default: 1000 |
 | ysql_yb_ash_sample_size | Maximum number of events captured per sampling interval. Changing this flag doesn't require a TServer restart. Default:  500 |
+| ysql_yb_ash_tserver_fetch_timeout_ms | Timeout (in milliseconds) for fetching YB-TServer samples in each sampling interval. If the fetch fails or times out, that interval stores no YB-TServer samples, but still stores its YSQL samples. Changing this flag doesn't require a TServer restart. Default: 5000 <br> Not available in any released version yet. |
 
 ## YSQL views
 
@@ -151,6 +152,8 @@ These are the wait events introduced by YugabyteDB. Some of the following [wait 
 | YbQueryDiagnostics| LWLock | A YSQL backend is waiting for YugabyteDB query diagnostics hash table memory access. |
 | YbQueryDiagnosticsCircularBuffer| LWLock | A YSQL backend is waiting for YugabyteDB query diagnostics circular buffer memory access. |
 | YBTxnConflictBackoff | Timeout | A YSQL backend is waiting for transaction conflict resolution with an exponential backoff. |
+| YbAshTServerFetch | IPC | The ASH collector is fetching YB-TServer samples. Shown for the ASH collector in `pg_stat_activity`. <br> Not available in any released version yet. |
+| YbAshMemoryRead | IO | The ASH collector is reading the memory usage of the sampled YSQL backends. Shown for the ASH collector in `pg_stat_activity`. <br> Not available in any released version yet. |
 
 ### YB-TServer
 
