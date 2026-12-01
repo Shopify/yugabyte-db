@@ -120,12 +120,15 @@ class SnapshotState : public StateWithTablets {
       SysSnapshotEntryPB* out, ForClient for_client,
       const ListSnapshotsDetailOptionsPB& options) const;
   Status StoreToWriteBatch(docdb::KeyValueWriteBatchPB* out);
+  Status StoreCompletionToWriteBatch(
+      docdb::KeyValueWriteBatchPB* out, bool prune_non_namespace_entries = false) const;
   Status TryStartDelete();
   bool delete_started() const;
   void PrepareOperations(TabletSnapshotOperations* out);
   void SetVersion(int value);
   bool NeedCleanup() const;
   bool ShouldUpdate(const SnapshotState& other) const;
+  void CopyTransientStateFrom(const SnapshotState& existing);
   void DeleteAborted(const Status& status);
   bool HasExpired(HybridTime now) const;
   Result<NamespaceId> GetNamespaceId() const;
@@ -133,6 +136,8 @@ class SnapshotState : public StateWithTablets {
   size_t ResetRunning() override;
 
  private:
+  Status StoreToWriteBatchWithVersion(
+      docdb::KeyValueWriteBatchPB* out, int64_t version, bool prune_non_namespace_entries) const;
   std::optional<SysSnapshotEntryPB::State> GetTerminalStateForStatus(const Status& status) override;
   Status CheckDoneStatus(const Status& status) override;
 
@@ -159,9 +164,19 @@ class SnapshotState : public StateWithTablets {
 Result<dockv::KeyBytes> EncodedSnapshotKey(
     const TxnSnapshotId& id, SnapshotCoordinatorContext* context);
 
+// Strips runtime-only and duplicate fields not consumed by backup/export/import/restore from
+// snapshot catalog entries to keep sys.catalog Raft payloads small.
+SysTabletsEntryPB PruneSysTabletEntryForSnapshot(const SysTabletsEntryPB& src);
+void PruneSysTableEntryForSnapshot(SysTablesEntryPB* pb);
+void SerializeSysTabletEntryForSnapshot(
+    const SysTabletsEntryPB& src, bool prune, std::string* out);
+void SerializeSysTableEntryForSnapshot(
+    const SysTablesEntryPB& src, bool prune, std::string* out);
+
 class ListSnapshotsDetailOptionsFactory {
  public:
   static ListSnapshotsDetailOptionsPB CreateWithNoDetails();
+  static ListSnapshotsDetailOptionsPB CreateWithNamespaceOnly();
 
   ListSnapshotsDetailOptionsFactory() = delete;
 };

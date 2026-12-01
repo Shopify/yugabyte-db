@@ -11,8 +11,11 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <google/protobuf/text_format.h>
+
 #include "yb/common/snapshot.h"
 #include "yb/gutil/strings/split.h"
+#include "yb/master/master_admin.proxy.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_ddl.proxy.h"
 #include "yb/tools/yb-admin-test-base.h"
@@ -1182,6 +1185,219 @@ TEST_F(YbAdminSnapshotTest, TtlDuringUpgrade) {
   ASSERT_OK(conn_demo.Execute("DROP TABLE t1"));
   auto table = ASSERT_RESULT(GetTableByName("t1"));
   ASSERT_EQ(table.state(), master::SysTablesEntryPB::DELETED);
+}
+
+// Verifies that DELETE_ON_MASTER produces identical catalog entries across masters even when
+// snapshot_prune_entries_on_delete differs across peers (e.g., rolling upgrade / staggered flag
+// change), and that delete-completion pruning happens only in the leader-generated WRITE_OP so
+// all replicas persist the same pruned DELETED row across failovers.
+TEST_F(YbAdminSnapshotTest, DeleteFailoverWithMixedPruneFlags) {
+  ASSERT_OK(PrepareCommon());
+  auto conn = ASSERT_RESULT(PgConnect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE demo"));
+  auto conn_demo = ASSERT_RESULT(PgConnect("demo"));
+  ASSERT_OK(conn_demo.Execute("CREATE TABLE t1 (id INT PRIMARY KEY)"));
+
+  master::TableIdentifierPB ns_identifier;
+  ns_identifier.mutable_namespace_()->set_database_type(YQL_DATABASE_PGSQL);
+  ns_identifier.mutable_namespace_()->set_name("demo");
+  const auto snapshot_id = ASSERT_RESULT(test_admin_client_->CreateSnapshotAndWait(
+      SnapshotScheduleId(Uuid::Nil()), ns_identifier));
+
+  // Delay tombstone cleanup and pause DELETE_ON_TABLET RPCs across all 3 masters.
+  // Enable delete-completion pruning on the current leader only; disable on followers.
+  auto* initial_leader = cluster_->GetLeaderMaster();
+  auto unpause_masters = ScopeExit([this] {
+    for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+      auto* m = cluster_->master(i);
+      if (m->IsProcessAlive()) {
+        WARN_NOT_OK(
+            cluster_->SetFlag(m, "TEST_pause_issuing_tserver_snapshot_requests", "false"),
+            "Failed to unpause snapshot requests on master");
+      }
+    }
+  });
+  for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+    auto* m = cluster_->master(i);
+    ASSERT_OK(cluster_->SetFlag(m, "snapshot_coordinator_cleanup_delay_ms", "60000"));
+    ASSERT_OK(cluster_->SetFlag(m, "TEST_pause_issuing_tserver_snapshot_requests", "true"));
+    ASSERT_OK(cluster_->SetFlag(
+        m, "snapshot_prune_entries_on_delete", m == initial_leader ? "true" : "false"));
+  }
+
+  auto list_snapshot = [&](bool prepare_for_backup) -> Result<master::ListSnapshotsResponsePB> {
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterBackupProxy>();
+    master::ListSnapshotsRequestPB req;
+    req.set_snapshot_id(snapshot_id.AsSlice().ToBuffer());
+    req.set_list_deleted_snapshots(true);
+    req.set_prepare_for_backup(prepare_for_backup);
+    master::ListSnapshotsResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s * kTimeMultiplier);
+    RETURN_NOT_OK(proxy.ListSnapshots(req, &resp, &rpc));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    return resp;
+  };
+
+  auto count_entry_types = [](const master::SysSnapshotEntryPB& entry) {
+    struct Counts {
+      int namespaces = 0;
+      int tables = 0;
+      int tablets = 0;
+    } c;
+    for (const auto& e : entry.entries()) {
+      if (e.type() == master::SysRowEntryType::NAMESPACE) ++c.namespaces;
+      if (e.type() == master::SysRowEntryType::TABLE) ++c.tables;
+      if (e.type() == master::SysRowEntryType::TABLET) ++c.tablets;
+    }
+    return c;
+  };
+
+  auto dump_persisted_snapshot = [&](size_t master_idx) -> Result<master::SysSnapshotEntryPB> {
+    auto proxy = cluster_->GetMasterProxy<master::MasterAdminProxy>(master_idx);
+    master::DumpSysCatalogEntriesRequestPB req;
+    req.set_entry_type(master::SysRowEntryType::SNAPSHOT);
+    req.set_entity_id_filter(snapshot_id.AsSlice().ToBuffer());
+    master::DumpSysCatalogEntriesResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s * kTimeMultiplier);
+    RETURN_NOT_OK(proxy.DumpSysCatalogEntries(req, &resp, &rpc));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    SCHECK_EQ(resp.entries_size(), 1, IllegalState, "Expected 1 persisted snapshot entry");
+    master::SysSnapshotEntryPB pb;
+    SCHECK(
+        google::protobuf::TextFormat::ParseFromString(resp.entries(0).pb_debug_string(), &pb),
+        Corruption, "Failed to parse persisted SysSnapshotEntryPB");
+    return pb;
+  };
+
+  auto all_tablets_deleted = [](const master::SysSnapshotEntryPB& entry) {
+    if (entry.tablet_snapshots_size() == 0) {
+      return false;
+    }
+    for (const auto& tablet : entry.tablet_snapshots()) {
+      if (tablet.state() != SysSnapshotEntryPB::DELETED) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Start deletion while tablet delete RPCs are paused.
+  {
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterBackupProxy>();
+    master::DeleteSnapshotRequestPB req;
+    req.set_snapshot_id(snapshot_id.AsSlice().ToBuffer());
+    master::DeleteSnapshotResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s * kTimeMultiplier);
+    ASSERT_OK(proxy.DeleteSnapshot(req, &resp, &rpc));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+  }
+
+  // On the leader (flag=true), DeleteReplicated must NOT have pruned entries locally.
+  auto deleting_before_failover = ASSERT_RESULT(list_snapshot(/* prepare_for_backup= */ false));
+  ASSERT_EQ(deleting_before_failover.snapshots_size(), 1);
+  ASSERT_EQ(deleting_before_failover.snapshots(0).entry().state(), SysSnapshotEntryPB::DELETING);
+  const auto counts_before = count_entry_types(deleting_before_failover.snapshots(0).entry());
+  ASSERT_GE(counts_before.namespaces, 1);
+  ASSERT_GE(counts_before.tables, 1);
+  ASSERT_GE(counts_before.tablets, 1);
+
+  // Verify every master persisted the identical unpruned DELETING row in sys.catalog.
+  for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          auto pb = VERIFY_RESULT(dump_persisted_snapshot(i));
+          if (pb.state() != SysSnapshotEntryPB::DELETING) {
+            return false;
+          }
+          const auto c = count_entry_types(pb);
+          return c.namespaces == counts_before.namespaces &&
+                 c.tables == counts_before.tables &&
+                 c.tablets == counts_before.tablets;
+        },
+        30s, Format("Wait for master $0 to persist unpruned DELETING row", i)));
+  }
+
+  // Backup preparation must be rejected while DELETING.
+  ASSERT_NOK_STR_CONTAINS(
+      list_snapshot(/* prepare_for_backup= */ true), "Cannot prepare snapshot");
+
+  // Fail over mid-delete to a follower (flag=false) and verify identical catalog entries.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+  auto deleting_after_failover = ASSERT_RESULT(list_snapshot(/* prepare_for_backup= */ false));
+  ASSERT_EQ(deleting_after_failover.snapshots_size(), 1);
+  ASSERT_EQ(deleting_after_failover.snapshots(0).entry().state(), SysSnapshotEntryPB::DELETING);
+  const auto counts_after = count_entry_types(deleting_after_failover.snapshots(0).entry());
+  ASSERT_EQ(counts_after.namespaces, counts_before.namespaces);
+  ASSERT_EQ(counts_after.tables, counts_before.tables);
+  ASSERT_EQ(counts_after.tablets, counts_before.tablets);
+  ASSERT_NOK_STR_CONTAINS(
+      list_snapshot(/* prepare_for_backup= */ true), "Cannot prepare snapshot");
+
+  // Now enable delete-completion pruning on the active leader only (keep followers false),
+  // resume tablet deletes, and let the leader replicate the pruned delete-complete WRITE_OP.
+  const auto completing_leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
+  for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+    auto* m = cluster_->master(i);
+    ASSERT_OK(cluster_->SetFlag(
+        m, "snapshot_prune_entries_on_delete", i == completing_leader_idx ? "true" : "false"));
+    ASSERT_OK(cluster_->SetFlag(m, "TEST_pause_issuing_tserver_snapshot_requests", "false"));
+  }
+
+  // Wait until the leader-generated completion WRITE_OP has actually been persisted to sys.catalog
+  // (ListSnapshots reports in-memory aggregated state before SubmitWrite commits to Raft).
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto pb = VERIFY_RESULT(dump_persisted_snapshot(completing_leader_idx));
+        if (!all_tablets_deleted(pb)) {
+          return false;
+        }
+        const auto c = count_entry_types(pb);
+        return c.namespaces == counts_before.namespaces && c.tables == 0 && c.tablets == 0;
+      },
+      30s, "Wait for completing leader to persist pruned DELETED row"));
+
+  // Leader's in-memory state must also drop non-namespace entries once the pruned write commits,
+  // matching followers and post-failover ListSnapshots responses.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(list_snapshot(/* prepare_for_backup= */ false));
+        if (resp.snapshots_size() != 1 ||
+            resp.snapshots(0).entry().state() != SysSnapshotEntryPB::DELETED) {
+          return false;
+        }
+        const auto c = count_entry_types(resp.snapshots(0).entry());
+        return c.namespaces == counts_before.namespaces && c.tables == 0 && c.tablets == 0;
+      },
+      30s, "Wait for completing leader in-memory state to prune non-namespace entries"));
+
+  // Fail over to a follower whose local flag is false: it must have applied the identical
+  // replicated namespace-only DELETED row from the leader-generated completion WRITE_OP.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+  const auto new_leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
+  ASSERT_NE(new_leader_idx, completing_leader_idx);
+  auto persisted_after_failover = ASSERT_RESULT(dump_persisted_snapshot(new_leader_idx));
+  ASSERT_TRUE(all_tablets_deleted(persisted_after_failover));
+  const auto persisted_counts = count_entry_types(persisted_after_failover);
+  ASSERT_EQ(persisted_counts.namespaces, counts_before.namespaces);
+  ASSERT_EQ(persisted_counts.tables, 0);
+  ASSERT_EQ(persisted_counts.tablets, 0);
+
+  auto deleted_after_failover = ASSERT_RESULT(list_snapshot(/* prepare_for_backup= */ false));
+  ASSERT_EQ(deleted_after_failover.snapshots_size(), 1);
+  ASSERT_EQ(deleted_after_failover.snapshots(0).entry().state(), SysSnapshotEntryPB::DELETED);
+  const auto deleted_counts = count_entry_types(deleted_after_failover.snapshots(0).entry());
+  ASSERT_EQ(deleted_counts.namespaces, counts_before.namespaces);
+  ASSERT_EQ(deleted_counts.tables, 0);
+  ASSERT_EQ(deleted_counts.tablets, 0);
+  ASSERT_NOK_STR_CONTAINS(
+      list_snapshot(/* prepare_for_backup= */ true), "Cannot prepare snapshot");
 }
 
 }  // namespace tools
