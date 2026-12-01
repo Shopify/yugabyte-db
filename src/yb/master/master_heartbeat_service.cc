@@ -51,6 +51,7 @@
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 
 DEFINE_UNKNOWN_int32(tablet_report_limit, 1000,
              "Max Number of tablets to report during a single heartbeat. "
@@ -1510,6 +1511,8 @@ void MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange(
     }
     auto ts_desc_result = master_->ts_manager()->LookupTSByUUID(peer.permanent_uuid());
     if (!ts_desc_result.ok()) {
+      TEST_SYNC_POINT("MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange:"
+                      "TServerNotFound");
       if (!FLAGS_enable_register_ts_from_raft) {
         LOG(WARNING) << "Tablet server has never reported in. "
                     << "Not including in replica locations map yet. Peer: "

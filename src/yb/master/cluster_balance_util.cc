@@ -24,6 +24,7 @@
 #include "yb/util/atomic.h"
 #include "yb/util/format.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 
 using std::string;
 using std::vector;
@@ -840,6 +841,8 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
           // Note that we've assumed that for every TS there is a unique placement block
           // to which it can be mapped (see the validation rules in yb_admin-client).
           // If there is no unique placement block then it is simply the C.R.Z of the TS itself.
+          TEST_SYNC_POINT(
+              "PerTableLoadState::CanSelectWrongPlacementReplicaToMove:TargetAccepted");
           auto ci_from_ts = GetValidPlacement(from_uuid);
           auto ci_to_ts = GetValidPlacement(to_uuid);
           if (ci_to_ts.has_value() && ci_from_ts.has_value() &&

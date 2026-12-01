@@ -38,6 +38,7 @@
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 
 DEFINE_RUNTIME_bool(enable_load_balancing, true,
     "Choose whether to enable cluster load balancing.");
@@ -600,6 +601,7 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   }
 
   VLOG(1) << "Global state after analyzing all tablets: " << global_state_->ToString();
+  TEST_SYNC_POINT("ClusterLoadBalancer::RunClusterBalancer:AnalysisDone");
 
   bool task_added = false;
   // Output parameters are unused in the cluster balancer, but useful in testing.
@@ -1476,6 +1478,8 @@ Result<std::optional<TabletId>> ClusterLoadBalancer::GetTabletToMove(
       }
     }
   }
+
+  TEST_SYNC_POINT("ClusterLoadBalancer::GetTabletToMove:TabletsFiltered");
 
   // Below, we choose a tablet to move. We first filter out any tablets which cannot be moved
   // because of placement limitations. Then, we prioritize moving a tablet whose leader is in the
