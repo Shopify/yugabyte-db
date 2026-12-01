@@ -2274,7 +2274,8 @@ TEST_F_EX(PgAshTest, FetchTimeoutRuntimeChange, PgAshSlowFetchHandlerTest) {
   ASSERT_OK(StartWriteWorkload("t", 2));
 
   const auto start_ms = ASSERT_RESULT(NowMs());
-  ASSERT_OK(WaitForPidCycles(sleeper_pid, start_ms, 4, 10 * kDefaultFetchTimeout));
+  ASSERT_OK(WaitForPidCycles(
+      sleeper_pid, start_ms, 4, 10 * kDefaultFetchTimeout * kTimeMultiplier));
   auto cycles = ASSERT_RESULT(FetchAshCycles(sleeper_pid, start_ms));
   LOG(INFO) << "Cycles with the default timeout: " << AshCyclesToString(cycles);
   int64_t tserver_rows = 0;
@@ -2318,7 +2319,7 @@ TEST_F_EX(PgAshTest, FetchTimeoutRuntimeChange, PgAshSlowFetchHandlerTest) {
       }
     }
     return true;
-  }, 10 * kDefaultFetchTimeout, "cycles with the new timeout");
+  }, 10 * kDefaultFetchTimeout * kTimeMultiplier, "cycles with the new timeout");
   LOG(INFO) << "Cycles after the change: " << AshCyclesToString(cycles);
   ASSERT_OK(status);
 
@@ -2488,11 +2489,12 @@ TEST_F_EX(PgAshTest, BatchedReadSkipsOverwrittenSamples, PgAshSmallBufferTest) {
         static_cast<int64_t>(kBufferSamples);
   }, 30s * kTimeMultiplier, "circular buffer full"));
 
-  // Two samples per batch, 50 ms apart: slower than the collector stores at least five samples
-  // per 50 ms cycle.
+  // Two samples per batch, one sampling interval or more apart: slower than the collector stores
+  // at least five samples per cycle.
   auto reader = ASSERT_RESULT(Connect());
   ASSERT_OK(reader.Execute("SET yb_test_ash_read_batch_size = 2"));
-  ASSERT_OK(reader.Execute("SET yb_test_ash_read_batch_delay_ms = 50"));
+  ASSERT_OK(reader.ExecuteFormat(
+      "SET yb_test_ash_read_batch_delay_ms = $0", kSamplingIntervalMs * kTimeMultiplier));
   for (int read = 0; read != 3; ++read) {
     const auto sample_times = ASSERT_RESULT(reader.FetchRows<int64_t>(
         "SELECT (extract(epoch FROM sample_time) * 1000000)::bigint "
