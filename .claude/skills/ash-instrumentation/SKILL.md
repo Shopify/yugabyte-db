@@ -201,22 +201,27 @@ and `src/yb/master/async_rpc_tasks.{cc,h}`):
 The collector filters out the high-frequency control RPCs before sampling. `ShouldIgnoreCall(...)`
 in `src/yb/tserver/pg_client_service.cc` drops any call whose aux-info method is
 `ActiveSessionHistory`, `AcquireAdvisoryLock`, or `Perform` when `req.ignore_ash_and_perform_calls()`
-is set. It is the one filter for RPC calls: the reactor walk and the local-call visit apply it to
-the live wait state and again to the `WaitStateInfoPB`, through overloads that both call the
-`(ignore, code, method)` form. Tracker entries do not go through it (`AddWaitStatesToResponse` skips
-only `kIdle`), so requests that arrive over shared memory, held by the Perform tracker, are not
-filtered by method. The real ASH sampler **always** sets that flag
-(`PgClient::Impl::ActiveSessionHistory` in `src/yb/yql/pggate/pg_client.cc`), so in production
-these RPCs are filtered.
+is set, and the real ASH sampler **always** sets it (`PgClient::Impl::ActiveSessionHistory` in
+`src/yb/yql/pggate/pg_client.cc`). It is the one filter for RPC calls: the reactor walk and the
+local-call visit apply it to the live wait state and again to the `WaitStateInfoPB`, through
+overloads that both call the `(ignore, code, method)` form. Tracker entries do not go through it
+(`AddWaitStatesToResponse` skips only `kIdle`).
 
-`Perform` is the main YSQL data path, so most pg_client service-layer work runs under a `Perform`
-call. A wait state you add there is dropped by this filter unless its code is explicitly allowlisted.
-There is one carve-out today: `kXCluster_WaitForSafeTime`.
+`Perform` is the main YSQL data path, so most pg_client service-layer work runs under a `Perform`.
+A `Perform` reaches the sampler in one of two ways:
+
+- **Over shared memory** (the default on Linux, when the request fits the exchange): its wait state
+  is in `SharedMemoryPgPerformTracker()`, which is sampled whatever the code (other than `kIdle`).
+- **As an RPC** (macOS; `--pg_client_use_shared_memory=false`, which with
+  `enable_object_locking_for_table_locks` on also needs `--enable_object_lock_fastpath=false`; or a
+  request too large for the exchange): `ShouldIgnoreCall` drops it unless its code is in the
+  `Perform` allowlist. There is one carve-out today: `kXCluster_WaitForSafeTime`.
 
 So when instrumenting a wait event reachable from the pg_client service layer (inside a `Perform`
 handler), **add your `WaitStateCode` to the `Perform` allowlist in `ShouldIgnoreCall`** alongside
-`kXCluster_WaitForSafeTime`, or the sample is silently discarded in production. Edit the
-`(ignore_ash_and_perform_calls, code, method)` overload only; the others delegate to it:
+`kXCluster_WaitForSafeTime`, or the sample is silently discarded for every `Perform` that arrives as
+an RPC. Edit the `(ignore_ash_and_perform_calls, code, method)` overload only; the others delegate
+to it:
 
 ```cpp
 if (method == "Perform" && code != ash::WaitStateCode::kXCluster_WaitForSafeTime &&
@@ -225,10 +230,11 @@ if (method == "Perform" && code != ash::WaitStateCode::kXCluster_WaitForSafeTime
 }
 ```
 
-Watch for the false pass: `wait_states-itest` may not set `ignore_ash_and_perform_calls`, so the
-"entered" test can pass while the production sampler drops the sample. The `pg_ash-test.cc` query-id
-test queries `yb_active_session_history` (the real flagged path) and will catch a missing allowlist
-entry.
+Watch for the false pass: with default flags no test catches a missing allowlist entry.
+`wait_states-itest` may not set `ignore_ash_and_perform_calls`, and the `pg_ash-test.cc` query-id
+test goes over shared memory, where the Perform tracker samples the code anyway. To exercise the
+filtered path, run the query-id check with `--pg_client_use_shared_memory=false` and
+`--enable_object_lock_fastpath=false` in the tablet servers' flags.
 
 ## Test it
 
@@ -302,7 +308,8 @@ See `src/AGENTS.md` for general build/test guidance.
   tasks (capture in ctor, `ADOPT_WAIT_STATE` in each pool-thread entry point, `send_metadata` on the
   downstream RPC) → tserver-side samples show `query_id = 0` instead of the originating query.
 - Wait event on a `Perform` (pg_client service-layer) path not added to the `ShouldIgnoreCall`
-  allowlist → `wait_states-itest` passes but the real sampler drops the sample in production.
+  allowlist → tests with default flags pass (shared memory), but the real sampler drops the sample
+  whenever the `Perform` arrives as an RPC.
 - Forgetting the `GetWaitStateType`, `GetWaitStateDescription`, **or `GetWaitStateAuxDescription`**
   case for a new code. All three switches lack a `default`; the last is the one most often missed and
   it breaks the build.
@@ -329,6 +336,7 @@ Verify the change covers all that apply:
 - [ ] Background/non-RPC path: asked the user whether to reuse or add a `FixedQueryId` (not invented
       silently).
 - [ ] pg_client service-layer (`Perform` path) wait event: code added to the `Perform` allowlist in
-      `ShouldIgnoreCall` (`pg_client_service.cc`), else the production sampler drops it.
+      `ShouldIgnoreCall` (`pg_client_service.cc`), else the sampler drops it for every `Perform`
+      that arrives as an RPC.
 - [ ] Master-orchestrated path: wait state captured in the task ctor, `ADOPT_WAIT_STATE` in each
       pool-thread entry point, and `send_metadata` set on the downstream master/tserver RPCs.

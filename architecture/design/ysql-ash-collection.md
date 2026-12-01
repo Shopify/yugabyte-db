@@ -83,7 +83,11 @@ and races with nothing.
 
 `AddWaitStatesToResponse` (`pg_client_service.cc`) skips entries whose live `code()` is `kIdle`
 before building a `WaitStateInfoPB`, then keeps its check of the protobuf's code. Most raft-log
-entries are idle, so most entries cost one atomic read.
+entries are idle, so most entries cost one atomic read. It applies no other filter:
+`ShouldIgnoreCall` sees only inbound calls (see "Inbound RPCs: the reactor walk"). A `Perform` that
+arrives over shared memory is therefore sampled from the Perform tracker whatever its code, while
+one that arrives as an RPC (shared memory off, or a request too large for the exchange) is dropped
+unless its code is in the `Perform` allowlist.
 
 ### Locks and lifetime
 

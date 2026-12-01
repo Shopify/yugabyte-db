@@ -98,9 +98,11 @@ Design: `architecture/design/ysql-ash-collection.md`, "TServer collection" and "
   `WaitStateInfoPB`. Drops `kIdle`, and, when `req.ignore_ash_and_perform_calls()` is set, the
   methods `ActiveSessionHistory`, `AcquireAdvisoryLock`, and `Perform`. `Perform` has one allowlist
   carve-out: `kXCluster_WaitForSafeTime`. The real sampler always sets the flag
-  (`PgClient::Impl::ActiveSessionHistory` in `src/yb/yql/pggate/pg_client.cc`), so a service-layer
-  wait event on the `Perform` path must add its code to this `Perform` allowlist or it is dropped in
-  production.
+  (`PgClient::Impl::ActiveSessionHistory` in `src/yb/yql/pggate/pg_client.cc`). Tracker entries do
+  not go through this filter, so a `Perform` over shared memory is sampled from the Perform tracker
+  whatever its code (other than `kIdle`); a service-layer wait event on the `Perform` path must
+  still add its code to this `Perform` allowlist, or it is dropped whenever the `Perform` arrives as
+  an RPC (see SKILL.md).
 
 ## RPC metadata options — `src/yb/rpc/service.proto` (~14-32)
 

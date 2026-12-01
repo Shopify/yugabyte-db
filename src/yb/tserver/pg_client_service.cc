@@ -2386,8 +2386,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   }
 
   // The one filter for RPC wait states, applied to the live state before building its protobuf and
-  // to the protobuf. To sample a wait code reached under Perform in production, add it to the
-  // Perform allowlist here.
+  // to the protobuf. To sample a wait code reached under a Perform that arrives as an RPC, add it
+  // to the Perform allowlist here. Tracker entries skip this filter, so a Perform over shared
+  // memory is sampled from the Perform tracker unless it is idle.
   static bool ShouldIgnoreCall(
       bool ignore_ash_and_perform_calls, ash::WaitStateCode code, std::string_view method) {
     // Ignore log-appenders which are just Idle.
