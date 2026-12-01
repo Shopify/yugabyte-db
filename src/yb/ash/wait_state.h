@@ -703,7 +703,8 @@ class WaitStateTracker {
   WaitStateTracker(const WaitStateTracker&) = delete;
   void operator=(const WaitStateTracker&) = delete;
 
-  // wait_state must not be null; a null one is a DFATAL and returns an empty registration.
+  // wait_state must not be null: a null one is a LOG(DFATAL), and in release builds returns an
+  // empty registration.
   [[nodiscard]] WaitStateRegistration Track(const WaitStateInfoPtr& wait_state);
 
   // Not a snapshot across shards, but every entry is in exactly one shard: an entry tracked before

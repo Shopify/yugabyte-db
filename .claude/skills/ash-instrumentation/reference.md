@@ -4,7 +4,7 @@ File/line citations are against `master` and **will drift across commits** — t
 (including the `(~N)` approximate-line markers below) as a hint only, and `grep` the named symbol to
 locate the current line. All paths are relative to the repo root.
 
-## Macros — `src/yb/ash/wait_state.h` (~lines 36-67)
+## Macros - `src/yb/ash/wait_state.h` (~lines 40-70)
 
 | Macro | Meaning |
 |---|---|
@@ -24,37 +24,37 @@ locate the current line. All paths are relative to the repo root.
 
 Wait event code layout (32-bit): `<4-bit Component> <4-bit Class> <8-bit reserved> <16-bit Event>`.
 
-- `Component` (~106): `kYSQL`, `kYCQL`, `kTServer`, `kMaster`. Do not reorder.
-- `Class` (~114): `kTServerWait`, `kYCQLQuery`, `kClient`, `kRpc`, `kConsensus`, `kTabletWait`,
+- `Component` (~114): `kYSQL`, `kYCQL`, `kTServer`, `kMaster`. Do not reorder.
+- `Class` (~122): `kTServerWait`, `kYCQLQuery`, `kClient`, `kRpc`, `kConsensus`, `kTabletWait`,
   `kRocksDB`, `kCommon`. Do not reorder.
-- `WaitStateCode` (~140): all wait events, grouped by `YB_ASH_MAKE_EVENT(<Class>)`. The first member
+- `WaitStateCode` (~149): all wait events, grouped by `YB_ASH_MAKE_EVENT(<Class>)`. The first member
   of each class group carries the `((kName, YB_ASH_MAKE_EVENT(Class)))` marker; the rest are plain.
-- `FixedQueryId` (~230): synthetic query ids for background tasks (`kQueryIdForLogAppender`,
+- `FixedQueryId` (~244): synthetic query ids for background tasks (`kQueryIdForLogAppender`,
   `kQueryIdForFlush`, `kQueryIdForCompaction`, `kQueryIdForRaftUpdateConsensus`, ...).
-- `WaitStateType` (~246): `kCpu`, `kDiskIO`, `kRPCWait`, `kWaitOnCondition`, `kLock`. The coarse
+- `WaitStateType` (~260): `kCpu`, `kDiskIO`, `kRPCWait`, `kWaitOnCondition`, `kLock`. The coarse
   resource bucket; not encoded in the code bits, derived via `GetWaitStateType`.
-- `PggateRPC` (~256): instrumented pggate sync RPCs (used for `kWaitingOnTServer` aux info).
+- `PggateRPC` (~270): instrumented pggate sync RPCs (used for `kWaitingOnTServer` aux info).
 
 ## Mapping & description — `src/yb/ash/wait_state.cc`
 
-- `GetWaitStateType(WaitStateCode)` (~590): switch returning the `WaitStateType`. Add a `case` for
+- `GetWaitStateType(WaitStateCode)` (~868): switch returning the `WaitStateType`. Add a `case` for
   each new code.
-- `GetWaitStateDescription(WaitStateCode)` (~104): switch returning the human-readable string shown
+- `GetWaitStateDescription(WaitStateCode)` (~130): switch returning the human-readable string shown
   in `yb_wait_event_desc`. No `default` — every code must have a case.
-- `GetWaitStateAuxDescription(WaitStateCode)` (~680): **third** switch, just below `GetWaitStateType`.
+- `GetWaitStateAuxDescription(WaitStateCode)` (~995): **third** switch, just below `GetWaitStateType`.
   Returns what `wait_event_aux` holds for the code. Also no `default`, so a missing case is a build
   error. Tablet-bearing codes go in the `"This contains tablet ID."` group; others in the `""` group.
-- `GetWaitStatesDescription()` (~456): builds the full `(code, description)` list consumed by the PG
+- `GetWaitStatesDescription()` (~500): builds the full `(code, description)` list consumed by the PG
   view layer.
 
 ## Tablet id helpers — `src/yb/ash/wait_state.h`
 
-- `WaitStateInfo::UpdateCurrentTabletId(TabletIdView)` (~546): static; sets on the current thread's
+- `WaitStateInfo::UpdateCurrentTabletId(TabletIdView)` (~550): static; sets on the current thread's
   wait state. Usages: `service_util.cc:278`, `cdc_service.cc:1643`, `backup_service.cc:75`.
-- `WaitStateInfo::UpdateTabletId(TabletIdView)` (~545): on an explicit `WaitStateInfo` ptr. Usages:
-  `transaction_participant.cc:222`, `xcluster_poller.cc:844`.
+- `WaitStateInfo::UpdateTabletId(TabletIdView)` (~549): on an explicit `WaitStateInfo` ptr. Usages:
+  `transaction_participant.cc:230`, `xcluster_poller.cc:956`.
 
-## Background trackers — `src/yb/ash/wait_state.cc`
+## Background trackers - `src/yb/ash/wait_state.cc`
 
 `WaitStateTracker` (declared in `wait_state.h`) has `Track()`, which takes a non-null
 `WaitStateInfoPtr` and returns a move-only `WaitStateRegistration` that untracks on `Reset()` or
@@ -65,9 +65,9 @@ follows the same pattern:
 
 - `FlushAndCompactionWaitStatesTracker()` — RocksDB flush/compaction.
 - `RaftLogWaitStatesTracker()` — Raft log appender/sync.
-- `SharedMemoryPgPerformTracker()` — PG requests over shared memory (Perform and
+- `SharedMemoryPgPerformTracker()` - PG requests over shared memory (Perform and
   AcquireObjectLock).
-- `SharedMemoryPgAcquireObjectLockTracker()` — no callers; shared-memory AcquireObjectLock requests
+- `SharedMemoryPgAcquireObjectLockTracker()` - no callers; shared-memory AcquireObjectLock requests
   use the Perform tracker.
 - `XClusterPollerTracker()` — xCluster pollers.
 - `MinRunningHybridTimeTracker()` — min running hybrid time.
@@ -154,16 +154,16 @@ Run:
 `wait_states-itest` does not verify `query_id`; `pg_ash-test.cc` does, by querying
 `yb_active_session_history`. Two reference patterns:
 
-- `TestTServerMetadataSerializer` (~1331) — user-driven path: fetch `queryid` from
+- `TestTServerMetadataSerializer` (~1331) - user-driven path: fetch `queryid` from
   `pg_stat_statements`, assert `COUNT(*) ... WHERE query_id = $0` > 0.
-- `TestMinRunningHybridTimeWaitEventHasTabletId` (~1354) — background task: assert against
+- `TestMinRunningHybridTimeWaitEventHasTabletId` (~1354) - background task: assert against
   `std::to_underlying(ash::FixedQueryId::kQueryIdForMinRunningHybridTime)`.
 
 ```bash
 ./yb_build.sh release --cxx-test pg_ash-test --gtest_filter "*<YourTestName>*"
 ```
 
-## FixedQueryId — `src/yb/ash/wait_state.h` (~230)
+## FixedQueryId - `src/yb/ash/wait_state.h` (~244)
 
 Synthetic query ids for background (non-RPC) tasks. Real usages to copy (grep `UpdateMetadata` or the
 specific `kQueryIdFor...` in each file — line numbers drift): `flush_job.cc`, `compaction_job.cc`,

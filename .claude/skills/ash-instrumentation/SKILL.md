@@ -204,7 +204,8 @@ in `src/yb/tserver/pg_client_service.cc` drops any call whose aux-info method is
 is set, and the real ASH sampler **always** sets it (`PgClient::Impl::ActiveSessionHistory` in
 `src/yb/yql/pggate/pg_client.cc`). It is the one filter for RPC calls: the reactor walk and the
 local-call visit apply it to the live wait state and again to the `WaitStateInfoPB`, through
-overloads that both call the `(ignore, code, method)` form. Tracker entries do not go through it
+overloads that both call the `(ignore, code, method)` form, and keep a call only if both checks
+pass. Tracker entries do not go through it
 (`AddWaitStatesToResponse` skips only `kIdle`).
 
 `Perform` is the main YSQL data path, so most pg_client service-layer work runs under a `Perform`.
@@ -254,7 +255,7 @@ also add a test in `src/yb/yql/pgwrapper/pg_ash-test.cc` that confirms the ASH s
 wait event carries the **expected query_id**. Pick the pattern that matches the path:
 
 - **User-driven (RPC) path** — assert the sample carries the real query id from the user statement
-  (pattern: `TestTServerMetadataSerializer`, ~line 990):
+  (pattern: `TestTServerMetadataSerializer`, ~line 1331):
 
   ```cpp
   auto query_id = ASSERT_RESULT(conn_->FetchRow<int64_t>(
@@ -267,7 +268,7 @@ wait event carries the **expected query_id**. Pick the pattern that matches the 
   ```
 
 - **Background / non-RPC task** — assert the sample carries the chosen `FixedQueryId`
-  (pattern: `TestMinRunningHybridTimeWaitEventHasTabletId`, ~line 1013):
+  (pattern: `TestMinRunningHybridTimeWaitEventHasTabletId`, ~line 1354):
 
   ```cpp
   const auto query_id = std::to_underlying(ash::FixedQueryId::kQueryIdFor<...>);
@@ -308,7 +309,7 @@ See `src/AGENTS.md` for general build/test guidance.
   tasks (capture in ctor, `ADOPT_WAIT_STATE` in each pool-thread entry point, `send_metadata` on the
   downstream RPC) → tserver-side samples show `query_id = 0` instead of the originating query.
 - Wait event on a `Perform` (pg_client service-layer) path not added to the `ShouldIgnoreCall`
-  allowlist → tests with default flags pass (shared memory), but the real sampler drops the sample
+  allowlist -> tests with default flags pass (shared memory), but the real sampler drops the sample
   whenever the `Perform` arrives as an RPC.
 - Forgetting the `GetWaitStateType`, `GetWaitStateDescription`, **or `GetWaitStateAuxDescription`**
   case for a new code. All three switches lack a `default`; the last is the one most often missed and

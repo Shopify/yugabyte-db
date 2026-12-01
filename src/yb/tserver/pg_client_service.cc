@@ -2391,7 +2391,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   // memory is sampled from the Perform tracker unless it is idle.
   static bool ShouldIgnoreCall(
       bool ignore_ash_and_perform_calls, ash::WaitStateCode code, std::string_view method) {
-    // Ignore log-appenders which are just Idle.
     if (code == ash::WaitStateCode::kIdle) {
       return true;
     }

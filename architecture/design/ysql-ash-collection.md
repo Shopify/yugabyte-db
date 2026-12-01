@@ -86,8 +86,9 @@ before building a `WaitStateInfoPB`, then keeps its check of the protobuf's code
 entries are idle, so most entries cost one atomic read. It applies no other filter:
 `ShouldIgnoreCall` sees only inbound calls (see "Inbound RPCs: the reactor walk"). A `Perform` that
 arrives over shared memory is therefore sampled from the Perform tracker whatever its code, while
-one that arrives as an RPC (shared memory off, or a request too large for the exchange) is dropped
-unless its code is in the `Perform` allowlist.
+one that arrives as an RPC (shared memory off, or a request too large for the exchange) is dropped,
+when the caller sets `ignore_ash_and_perform_calls` as the PG collector always does, unless its code
+is in the `Perform` allowlist.
 
 ### Locks and lifetime
 
@@ -307,8 +308,9 @@ minute; neither is an error, which would restart the collector:
 
 - `ASH collector: TServer fetch failed: <status>`, with the timeout and the counters, when a fetch
   fails or times out;
-- `ASH collector: sampling cycle took <n> ms`, with the duration of each step (snapshot, memory,
-  fetch, store) and the counters, when a cycle takes more than three sampling intervals.
+- `ASH collector: sampling cycle took <n> ms`, with the duration of each step (snapshot for steps 1
+  and 2, then memory, fetch and store) and the counters, when a cycle takes more than three sampling
+  intervals.
 
 Both are logged after every lock is released. They reach the TServer's log through the postgres
 log.
