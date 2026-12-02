@@ -177,7 +177,11 @@ failure.
 Then the read loop. Entries are read with `ReadReplicatedMessagesForXCluster` (committed entries
 only) and converted with `PopulateXClusterRecords`, so the pusher reuses the xCluster reader and
 record format. A batch ends at E (and then carries S), after a change metadata entry, or once its
-records reach `local_catalog_push_batch_max_bytes` (default 1 MB, checked after each entry). If the
+records reach `local_catalog_push_batch_max_bytes` (default 1 MB, checked after each entry). It
+also ends before an entry whose records would take it over the RPC size limit
+(`rpc_max_message_size` less 1 KB for the rest of the request), since a larger request fails on
+every send; a copy whose next entry alone is over that limit is reseeded. The limit is the
+master's flag, so a tserver needs an `rpc_max_message_size` at least as large. If the
 log no longer holds the next entry, or a read returns nothing (committed index behind, or the log
 cache over its memory limit), the copy is sent what was read so far; with nothing read, a missing
 entry reseeds and an empty read waits until the RPC timeout.
@@ -229,7 +233,8 @@ leader starts it from the election time, not 0, until its first full catch-up.
 Batches in memory are charged to the `SysCatalogPusher` memory tracker until their slot is freed.
 
 What to watch: a growing `safe_time_lag_ms` or `max_target_lag_ops` means a copy is falling
-behind; `reseeds` rising without restarts or failovers means copies are being outrun by log GC;
+behind; `reseeds` rising without restarts or failovers means copies are being outrun by log GC, or
+that an entry is over the RPC size limit (logged as a warning);
 `stalls` and `rpc_failures` point at a misbehaving tserver; `bytes / rpcs` against `batch_bytes`
 shows how much sharing saves.
 
@@ -279,6 +284,8 @@ All in `yql/pgwrapper/pg_local_catalog-test.cc`, grouped by fixture.
 | `LogGoneAtFirstReadIsReseeded` | A copy is reseeded when the log is gone at the first read. |
 | `LogGoneMidBatchSendsWhatWasRead` | Log gone mid batch: what was read is sent without the safe time, and the next batch continues. |
 | `EmptyReadMidBatchSendsWhatWasRead` | An empty read mid batch: what was read is sent, and the next batch continues. |
+| `EntryOverRpcLimitIsReseeded` | A copy whose next entry alone is over the RPC size limit is reseeded. |
+| `BatchEndsBeforeEntryOverRpcLimit` | A batch ends before an entry that would take it over the RPC size limit. |
 | `ChangeMetadataEndsBatch` | A tablet metadata change ends its batch. |
 | `CopyBehindCatalogRestoreIsReseeded` | A copy behind a point-in-time restore is pushed up to the restore, then reseeded. |
 | **`PgLocalCatalogPushLogGcTest`** | |
