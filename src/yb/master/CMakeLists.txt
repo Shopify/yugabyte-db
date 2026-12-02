@@ -92,6 +92,7 @@ set(MASTER_SRCS
   cluster_balance.cc
   cluster_balance_activity_info.cc
   cluster_balance_util.cc
+  cluster_balancer_bg_task.cc
   encryption_manager.cc
   flush_manager.cc
   master-path-handlers.cc

@@ -62,14 +62,9 @@ using std::shared_ptr;
 using std::vector;
 
 METRIC_DEFINE_event_stats(
-    server, load_balancer_duration, "Cluster balancer duration",
-    yb::MetricUnit::kMilliseconds, "Duration of one cluster balancer run (in milliseconds)");
-
-METRIC_DEFINE_event_stats(
     server, catalog_manager_bg_task_duration, "Catalog manager background task duration",
     yb::MetricUnit::kMilliseconds,
-    "Duration of one catalog manager background task pass, without the cluster balancer run "
-    "(in milliseconds)");
+    "Duration of one catalog manager background task pass (in milliseconds)");
 
 DEFINE_RUNTIME_int32(catalog_manager_bg_task_wait_ms, 1000,
     "Amount of time the catalog manager background task thread waits between runs");
@@ -82,10 +77,6 @@ DEFINE_validator(transaction_table_check_interval_sec, FLAG_GT_VALUE_VALIDATOR(0
 
 DEFINE_RUNTIME_bool(autoscale_transaction_tables, true,
     "Automatically scale transaction status tables based on the number of live tservers.");
-
-DEFINE_RUNTIME_int32(load_balancer_initial_delay_secs, yb::master::kDelayAfterFailoverSecs,
-             "Amount of time to wait between becoming master leader and enabling the load "
-             "balancer.");
 
 DEFINE_RUNTIME_bool(sys_catalog_respect_affinity_task, true,
             "Whether the master sys catalog tablet respects cluster config preferred zones "
@@ -129,8 +120,6 @@ CatalogManagerBgTasks::CatalogManagerBgTasks(Master* master)
       thread_(nullptr),
       master_(master),
       catalog_manager_(master->catalog_manager_impl()),
-      cluster_balancer_duration_(METRIC_load_balancer_duration.Instantiate(
-          master_->metric_entity())),
       bg_task_duration_(METRIC_catalog_manager_bg_task_duration.Instantiate(
           master_->metric_entity())),
       last_live_tservers_(0) {
@@ -222,8 +211,7 @@ void CatalogManagerBgTasks::ClearDeadTServerMetrics() const {
   }
 }
 
-void CatalogManagerBgTasks::RunOnceAsLeader(
-    const LeaderEpoch& epoch, CoarseDuration& balancer_time) {
+void CatalogManagerBgTasks::RunOnceAsLeader(const LeaderEpoch& epoch) {
   LongOperationTracker long_operation_tracker(
       "CatalogManagerBgTasks::RunOnceAsLeader",
       FLAGS_master_bg_task_long_operation_warning_ms * 1ms);
@@ -254,7 +242,6 @@ void CatalogManagerBgTasks::RunOnceAsLeader(
   // Get list of tablets not yet running or already replaced.
   catalog_manager_->ExtractTabletsToProcess(&to_delete, &to_process);
 
-  bool processed_tablets = false;
   if (!to_process.empty()) {
     // For those tablets which need to be created in this round, assign replicas.
     TSDescriptorVector ts_descs = catalog_manager_->GetAllLiveNotBlacklistedTServers();
@@ -269,8 +256,6 @@ void CatalogManagerBgTasks::RunOnceAsLeader(
         Status s = catalog_manager_->ProcessPendingAssignmentsPerTable(
             table_id, tablets, epoch, &global_load_state);
         WARN_NOT_OK(s, "Assignment failed");
-        // Set processed_tablets as true if the call succeeds for at least one table.
-        processed_tablets = processed_tablets || s.ok();
         // TODO Add tests for this in the revision that makes
         // create/alter fault tolerant.
       }
@@ -289,9 +274,6 @@ void CatalogManagerBgTasks::RunOnceAsLeader(
   }
   TryResumeBackfillForTables(epoch, &table_map);
 
-  if (!processed_tablets) {
-    MaybeRunClusterBalancer(epoch, balancer_time);
-  }
   master_->tablet_split_manager().MaybeDoSplitting(epoch);
 
   WARN_NOT_OK(master_->clone_state_manager().Run(), "Failed to run CloneStateManager: ");
@@ -331,18 +313,6 @@ void CatalogManagerBgTasks::RunOnceAsLeader(
       "Failed to publish the ysql catalog history retention pin");
 }
 
-void CatalogManagerBgTasks::MaybeRunClusterBalancer(
-    const LeaderEpoch& epoch, CoarseDuration& balancer_time) {
-  if (catalog_manager_->TimeSinceElectedLeader() <=
-      MonoDelta::FromSeconds(FLAGS_load_balancer_initial_delay_secs)) {
-    return;
-  }
-  auto start = CoarseMonoClock::Now();
-  catalog_manager_->load_balance_policy_->RunClusterBalancer(epoch);
-  balancer_time = CoarseMonoClock::now() - start;
-  cluster_balancer_duration_->Increment(ToMilliseconds(balancer_time));
-}
-
 void CatalogManagerBgTasks::Run() {
   while (!closing_.load()) {
     TEST_PAUSE_IF_FLAG(TEST_pause_catalog_manager_bg_loop_start);
@@ -352,16 +322,13 @@ void CatalogManagerBgTasks::Run() {
                    << l.catalog_status().ToString();
     } else if (l.leader_status().ok()) {
       auto start = CoarseMonoClock::Now();
-      CoarseDuration balancer_time{};
-      RunOnceAsLeader(l.epoch(), balancer_time);
-      bg_task_duration_->Increment(
-          ToMilliseconds(CoarseMonoClock::now() - start - balancer_time));
+      RunOnceAsLeader(l.epoch());
+      bg_task_duration_->Increment(ToMilliseconds(CoarseMonoClock::now() - start));
       was_leader_ = true;
     } else {
       // leader_status is not ok.
       if (was_leader_) {
         LOG(INFO) << "Begin one-time cleanup on losing leadership";
-        cluster_balancer_duration_->Reset();
         bg_task_duration_->Reset();
         catalog_manager_->ResetMetrics();
         catalog_manager_->ResetTasksTrackers();

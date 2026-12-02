@@ -60,6 +60,7 @@ class CatalogManagerCdcBgTasks;
 class CdcsdkManager;
 class CdcsdkManagerIf;
 class CloneStateManager;
+class ClusterBalancerBgTask;
 class XClusterRpcTasks;
 class ClusterConfigInfo;
 class ClusterLoadBalancer;

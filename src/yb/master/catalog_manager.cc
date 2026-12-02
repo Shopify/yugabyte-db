@@ -131,6 +131,7 @@
 #include "yb/master/cdcsdk_manager.h"
 #include "yb/master/clone/clone_state_manager.h"
 #include "yb/master/cluster_balance.h"
+#include "yb/master/cluster_balancer_bg_task.h"
 #include "yb/master/encryption_manager.h"
 #include "yb/master/leader_epoch.h"
 #include "yb/master/master_admin.pb.h"
@@ -2522,6 +2523,9 @@ void CatalogManager::CompleteShutdown() {
   xcluster_manager_->CompleteShutdown();
   ysql_manager_->CompleteShutdown();
 
+  if (cluster_balancer_task_) {
+    cluster_balancer_task_->Shutdown();
+  }
   if (cdc_background_tasks_) {
     cdc_background_tasks_->Shutdown();
   }
@@ -12227,6 +12231,10 @@ Status CatalogManager::EnableBgTasks() {
   RETURN_NOT_OK_PREPEND(cdc_background_tasks_->Init(),
                         "Failed to initialize CDC cleanup background tasks");
 
+  cluster_balancer_task_.reset(new ClusterBalancerBgTask(master_));
+  RETURN_NOT_OK_PREPEND(cluster_balancer_task_->Init(),
+                        "Failed to initialize the cluster balancer background task");
+
   // Add bg thread to rebuild yql system partitions.
   refresh_yql_partitions_task_ = std::make_unique<rpc::ScheduledTaskTracker>();
   refresh_yql_partitions_task_->Bind(&master_->messenger()->scheduler());
@@ -14425,13 +14433,18 @@ Status CatalogManager::GoIntoShellMode() {
   LOG(INFO) << "Starting going into shell mode.";
   master_->SetShellMode(true);
 
+  std::unique_ptr<ClusterBalancerBgTask> cluster_balancer_task;
   std::unique_ptr<CatalogManagerCdcBgTasks> cdc_background_tasks;
   std::unique_ptr<CatalogManagerBgTasks> background_tasks;
   {
     LockGuard lock(mutex_);
     RETURN_NOT_OK(sys_catalog_->GoIntoShellMode());
+    cluster_balancer_task = std::move(cluster_balancer_task_);
     cdc_background_tasks = std::move(cdc_background_tasks_);
     background_tasks = std::move(background_tasks_);
+  }
+  if (cluster_balancer_task) {
+    cluster_balancer_task->Shutdown();
   }
   if (cdc_background_tasks) {
     cdc_background_tasks->Shutdown();

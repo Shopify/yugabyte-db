@@ -56,7 +56,7 @@ DECLARE_bool(tserver_heartbeat_metrics_add_drive_data);
 DECLARE_int32(TEST_load_balancer_wait_after_count_pending_tasks_ms);
 DECLARE_int32(TEST_load_balancer_wait_ms);
 DECLARE_int32(TEST_slowdown_master_async_rpc_tasks_by_ms);
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
+DECLARE_int32(load_balancer_bg_task_wait_ms);
 DECLARE_int32(load_balancer_max_concurrent_moves);
 DECLARE_int32(min_leader_stepdown_retry_interval_ms);
 DECLARE_int32(replication_factor);
@@ -340,20 +340,20 @@ TEST_F(LoadBalancerMiniClusterTest, TabletsInWrongPlacementMetric) {
 
   // Blacklist first tserver.
   ASSERT_OK(AddTserverToBlacklist(ts_idx, false /* leader_blacklist */));
-  SleepFor(FLAGS_catalog_manager_bg_task_wait_ms * 2ms);
+  SleepFor(FLAGS_load_balancer_bg_task_wait_ms * 2ms);
   ASSERT_EQ(tablets_in_wrong_placement->value(), peers_on_ts);
 
   // Change placement info to make first tserver invalid.
   // The invalid and blacklisted tablets should not be double-counted.
   ASSERT_OK(
       yb_admin_client_->ModifyPlacementInfo("cloud1.region2.zone,cloud2.region3.zone", 3, ""));
-  SleepFor(FLAGS_catalog_manager_bg_task_wait_ms * 2ms);
+  SleepFor(FLAGS_load_balancer_bg_task_wait_ms * 2ms);
   ASSERT_EQ(tablets_in_wrong_placement->value(), peers_on_ts);
 
   // Unblacklist first tserver.
   // The tablets are still invalid, so the metric should not change.
   ASSERT_OK(RemoveTserverFromBlacklist(ts_idx, false /* leader_blacklist */));
-  SleepFor(FLAGS_catalog_manager_bg_task_wait_ms * 2ms);
+  SleepFor(FLAGS_load_balancer_bg_task_wait_ms * 2ms);
   ASSERT_EQ(tablets_in_wrong_placement->value(), peers_on_ts);
 
   // Change placement info to make first tserver valid again.
@@ -434,7 +434,7 @@ TEST_F(LoadBalancerMiniClusterTest, UninitializedTSDescriptorOnPendingAddTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   // Increase the time between LB runs so we can better time things.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = test_bg_task_wait_ms;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_bg_task_wait_ms) = test_bg_task_wait_ms;
   // Set this to delay the add task so that we can have a pending add.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_master_async_rpc_tasks_by_ms) =
       test_bg_task_wait_ms + test_short_delay_ms;
@@ -509,7 +509,7 @@ TEST_F(LoadBalancerMiniClusterTest, UninitializedTSDescriptorOnPendingAddTest) {
   SleepFor(MonoDelta::FromMilliseconds(3 * test_bg_task_wait_ms));
 
   // If it has yet to happen, bring back the tserver so that load balancing can complete.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_bg_task_wait_ms) = 1000;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_master_async_rpc_tasks_by_ms) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_after_count_pending_tasks_ms) = 0;
 
@@ -639,7 +639,7 @@ TEST_F(LoadBalancerMiniClusterTest, CheckLoadBalanceDriveAware) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_min_leader_stepdown_retry_interval_ms) = 0;
 
   // Wait LB to move leaders
-  SleepFor(MonoDelta::FromMilliseconds(FLAGS_catalog_manager_bg_task_wait_ms * 2));
+  SleepFor(MonoDelta::FromMilliseconds(FLAGS_load_balancer_bg_task_wait_ms * 2));
   WaitLoadBalancerIdle(client_.get());
 
   auto before = ASSERT_RESULT(GetTabletsDriveStats(mini_cluster(), table_name()));

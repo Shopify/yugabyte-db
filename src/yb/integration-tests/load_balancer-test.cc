@@ -173,10 +173,10 @@ TEST_F(LoadBalancerTest, PendingLeaderStepdownRegressTest) {
     ASSERT_OK(external_mini_cluster_->SetFlag(external_mini_cluster_->master(i),
                                               "load_balancer_max_concurrent_moves_per_table", "5"));
     ASSERT_OK(external_mini_cluster_->SetFlag(external_mini_cluster_->master(i),
-                                              "catalog_manager_bg_task_wait_ms",
+                                              "load_balancer_bg_task_wait_ms",
                                               std::to_string(test_bg_task_wait_ms)));
   }
-  // Add stepdown delay of 2 * catalog_manager_bg_task_wait_ms.
+  // Add stepdown delay of 2 * load_balancer_bg_task_wait_ms.
   // This ensures that we will have pending stepdown tasks during a subsequent LB run.
   for (size_t i = 0; i < num_tablet_servers(); ++i) {
     ASSERT_OK(external_mini_cluster_->SetFlag(external_mini_cluster_->tablet_server(i),
@@ -387,7 +387,7 @@ class LoadBalancerTServerCrashLoopTest : public LoadBalancerManyTabletsTest {
         Format("--load_balancer_max_concurrent_tablet_remote_bootstraps=$0", kRbsLimit));
     opts->extra_master_flags.push_back(
         Format("--load_balancer_max_concurrent_tablet_remote_bootstraps_per_table=$0", kRbsLimit));
-    opts->extra_master_flags.push_back("--catalog_manager_bg_task_wait_ms=1000");
+    opts->extra_master_flags.push_back("--load_balancer_bg_task_wait_ms=1000");
     opts->extra_tserver_flags.push_back(
         Format("--follower_unavailable_considered_failed_sec=$0", kFollowerUnavailableSec));
   }

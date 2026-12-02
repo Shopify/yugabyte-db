@@ -35,7 +35,7 @@
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_int32(cleanup_split_tablets_interval_sec);
 DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
+DECLARE_int32(load_balancer_bg_task_wait_ms);
 DECLARE_int32(load_balancer_initial_delay_secs);
 
 
@@ -53,7 +53,7 @@ class PgLoadBalancerTest : public PgMiniTestBase {
 TEST_F(PgLoadBalancerTest, LoadBalanceDuringLongRunningTransaction) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_heartbeat_metrics_interval_ms) = 100;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_bg_task_wait_ms) = 1000;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_initial_delay_secs) = 20;
 
   auto conn = ASSERT_RESULT(Connect());
@@ -81,7 +81,7 @@ TEST_F(PgLoadBalancerTest, LoadBalanceDuringLongRunningTransaction) {
   SleepFor(
     (FLAGS_tserver_heartbeat_metrics_interval_ms * 2ms +
      FLAGS_load_balancer_initial_delay_secs * 1s +
-     FLAGS_catalog_manager_bg_task_wait_ms * 1ms) *
+     FLAGS_load_balancer_bg_task_wait_ms * 1ms) *
     kTimeMultiplier);
 
   ASSERT_OK(WaitFor([&]() -> Result<bool> {

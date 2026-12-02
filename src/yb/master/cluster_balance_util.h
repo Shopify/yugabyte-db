@@ -31,6 +31,7 @@
 #include "yb/util/size_literals.h"
 
 DECLARE_int32(leader_balance_threshold);
+DECLARE_int32(load_balancer_bg_task_wait_ms);
 DECLARE_int32(load_balancer_max_concurrent_tablet_remote_bootstraps);
 DECLARE_int32(load_balancer_max_concurrent_tablet_remote_bootstraps_per_table);
 DECLARE_int32(load_balancer_max_inbound_remote_bootstraps_per_tserver);
@@ -288,7 +289,7 @@ struct Options {
       FLAGS_load_balancer_min_inbound_remote_bootstraps_per_tserver;
 
   size_t kMaxInboundBytesPerTs =
-      FLAGS_remote_bootstrap_rate_limit_bytes_per_sec * FLAGS_catalog_manager_bg_task_wait_ms
+      FLAGS_remote_bootstrap_rate_limit_bytes_per_sec * FLAGS_load_balancer_bg_task_wait_ms
       / 1000;
 
   // Whether to limit the number of tablets that have more peers than configured at any given

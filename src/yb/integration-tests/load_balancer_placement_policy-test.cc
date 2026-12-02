@@ -49,7 +49,7 @@ using std::vector;
 
 using namespace std::literals;
 
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
+DECLARE_int32(load_balancer_bg_task_wait_ms);
 METRIC_DECLARE_entity(cluster);
 METRIC_DECLARE_gauge_uint32(total_table_load_difference);
 
@@ -669,7 +669,7 @@ TEST_F(LoadBalancerPlacementPolicyTest, UnderreplicatedAdd) {
   }, 15s * kTimeMultiplier, "Wait for ts0 removed from quorum."));
 
   // Should not add a replica in ts3 since that does not fix the under-replication in z0.
-  SleepFor(FLAGS_catalog_manager_bg_task_wait_ms * 2ms);
+  SleepFor(FLAGS_load_balancer_bg_task_wait_ms * 2ms);
   GetLoadOnTservers(table_name().table_name(), new_num_tservers, &counts_per_ts);
   ASSERT_EQ(counts_per_ts, expected_counts_per_ts);
 

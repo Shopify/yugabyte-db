@@ -39,7 +39,7 @@
 using std::string;
 using std::max;
 
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
+DECLARE_int32(load_balancer_bg_task_wait_ms);
 DECLARE_int32(heartbeat_interval_ms);
 
 using namespace std::literals;
@@ -169,16 +169,16 @@ TEST_F(LoadBalancerMultiTableTest, MultipleLeaderTabletMovesPerTable) {
   LOG(INFO) << "Done restarting ts-0";
 
   // Wait for one run of the load balancer to complete so we end up at the pause.
-  SetFlagOnAllMasters("TEST_pause_catalog_manager_bg_loop_start", "true");
-  SleepFor(MonoDelta::FromMilliseconds(FLAGS_catalog_manager_bg_task_wait_ms * 2));
+  SetFlagOnAllMasters("TEST_pause_load_balancer_bg_loop_start", "true");
+  SleepFor(MonoDelta::FromMilliseconds(FLAGS_load_balancer_bg_task_wait_ms * 2));
 
   // Re-enable load balancing and continue from the pause, but stop after one iteration.
   SetFlagOnAllMasters("enable_load_balancing", "true");
-  SetFlagOnAllMasters("TEST_pause_catalog_manager_bg_loop_end", "true");
-  SetFlagOnAllMasters("TEST_pause_catalog_manager_bg_loop_start", "false");
+  SetFlagOnAllMasters("TEST_pause_load_balancer_bg_loop_end", "true");
+  SetFlagOnAllMasters("TEST_pause_load_balancer_bg_loop_start", "false");
 
   // Wait for the load balancer run to complete, and for tservers to heartbeat new leaders.
-  SleepFor(MonoDelta::FromMilliseconds(FLAGS_catalog_manager_bg_task_wait_ms * 2 +
+  SleepFor(MonoDelta::FromMilliseconds(FLAGS_load_balancer_bg_task_wait_ms * 2 +
                                        FLAGS_heartbeat_interval_ms * 3 * kTimeMultiplier));
 
   // Check new leader counts.

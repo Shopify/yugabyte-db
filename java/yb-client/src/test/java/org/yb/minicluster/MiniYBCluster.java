@@ -86,6 +86,8 @@ public class MiniYBCluster implements AutoCloseable {
 
   public static final int CATALOG_MANAGER_BG_TASK_WAIT_MS = 500;
 
+  public static final int LOAD_BALANCER_BG_TASK_WAIT_MS = 500;
+
   private static final String TSERVER_MASTER_ADDRESSES_FLAG = "--tserver_master_addrs";
 
   private static final String TSERVER_MASTER_ADDRESSES_FLAG_REGEX =
@@ -771,6 +773,7 @@ public class MiniYBCluster implements AutoCloseable {
       "--local_ip_for_outbound_sockets=" + masterBindAddress,
       "--rpc_bind_addresses=" + masterBindAddress + ":" + masterRpcPort,
       "--catalog_manager_bg_task_wait_ms=" + CATALOG_MANAGER_BG_TASK_WAIT_MS,
+      "--load_balancer_bg_task_wait_ms=" + LOAD_BALANCER_BG_TASK_WAIT_MS,
       "--rpc_slow_query_threshold_ms=" + RPC_SLOW_QUERY_THRESHOLD,
       "--webserver_port=" + masterWebPort,
       "--callhome_enabled=false",

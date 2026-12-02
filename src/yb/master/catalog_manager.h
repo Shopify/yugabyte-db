@@ -2922,8 +2922,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // like the assignment and cleaner.
   friend class CatalogManagerBgTasks;
   friend class CatalogManagerCdcBgTasks;
+  friend class ClusterBalancerBgTask;
   std::unique_ptr<CatalogManagerBgTasks> background_tasks_;
   std::unique_ptr<CatalogManagerCdcBgTasks> cdc_background_tasks_;
+  std::unique_ptr<ClusterBalancerBgTask> cluster_balancer_task_;
 
   // Background threadpool, newer features use this (instead of the Background thread)
   // to execute time-lenient catalog manager tasks.
