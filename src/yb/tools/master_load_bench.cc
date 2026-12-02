@@ -175,6 +175,8 @@ DEFINE_NON_RUNTIME_string(data_dir, "",
     "only into the data_dir it was taken from.");
 DEFINE_NON_RUNTIME_string(csv_path, "",
     "Append long-format samples to this CSV file; empty = summary on stdout only.");
+DEFINE_NON_RUNTIME_string(tserver_report_path, "",
+    "When the run ends, write the replica and leader count of each tserver to this CSV file.");
 DEFINE_NON_RUNTIME_int32(master_rpc_port, 21100, "RPC port for the spawned master.");
 DEFINE_NON_RUNTIME_int32(master_web_port, 21101, "Webserver port for the spawned master.");
 DEFINE_NON_RUNTIME_int32(num_masters, 7,
@@ -3173,6 +3175,9 @@ class MasterLoadBench {
       RETURN_NOT_OK(CheckMasterAlive());
       SleepFor(500ms);
     }
+    if (!FLAGS_tserver_report_path.empty()) {
+      RETURN_NOT_OK(WriteTServerReport());
+    }
     if (!FLAGS_snapshot_dir.empty()) {
       SetPhase("snapshot");
       RETURN_NOT_OK(TakeSnapshot());
@@ -3192,6 +3197,19 @@ class MasterLoadBench {
  private:
   string PidFilePath(const string& name) const {
     return JoinPathSegments(FLAGS_data_dir, name + ".pid");
+  }
+
+  // Tservers are in uuid order, so the reports of two runs compare line by line.
+  Status WriteTServerReport() {
+    std::ofstream out(FLAGS_tserver_report_path, std::ios::trunc);
+    out << "uuid,zone,replicas,leaders\n";
+    for (const auto& ts : registry_.tservers()) {
+      out << ts->uuid() << "," << ts->cloud_info().placement_zone() << "," << ts->NumTablets()
+          << "," << ts->NumLeaders() << "\n";
+    }
+    out.close();
+    SCHECK(out.good(), IOError, Format("Cannot write $0", FLAGS_tserver_report_path));
+    return Status::OK();
   }
 
   // Kills the process a previous crashed run left behind, identified by our own pid file and
