@@ -2229,6 +2229,17 @@ void ClusterLoadBalancer::TEST_ExpireTierMigrationsAwaitingReport() {
   }
 }
 
+Result<bool> ClusterLoadBalancer::TEST_IsTServerDead(const TabletServerId& ts_uuid) const {
+  auto ts_desc = VERIFY_RESULT(catalog_manager_->master_->ts_manager()->LookupTSByUUID(ts_uuid));
+  return !ts_desc->IsLiveAndHasReported();
+}
+
+Result<bool> ClusterLoadBalancer::TEST_IsTServerQuiet(const TabletServerId& ts_uuid) const {
+  auto ts_desc = VERIFY_RESULT(catalog_manager_->master_->ts_manager()->LookupTSByUUID(ts_uuid));
+  return ts_desc->TimeSinceHeartbeat().ToMilliseconds() >=
+         FLAGS_leader_balance_unresponsive_timeout_ms;
+}
+
 Result<bool> ClusterLoadBalancer::HandleTierMigrations(
     TabletId* out_tablet_id, TabletServerId* out_ts_uuid) {
   const auto& desired_tier = state_->placement_.storage_tier();

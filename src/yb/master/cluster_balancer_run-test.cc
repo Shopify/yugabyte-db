@@ -1284,12 +1284,11 @@ TEST_F(ClusterBalancerRunTest, DeadTServerAllowsOnlyLeaderMoves) {
   ASSERT_OK(Sync());
 
   tservers_.at("ts3").sends_heartbeats = false;
-  // ts1 and ts2 keep sending heartbeats until a master background task marks ts3 as not live.
-  auto ts3_desc = ASSERT_RESULT(mini_master_->master()->ts_manager()->LookupTSByUUID("ts3"));
-  ASSERT_OK(WaitFor([this, &ts3_desc]() -> Result<bool> {
+  // ts1 and ts2 keep sending heartbeats until the balancer counts ts3 as dead.
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
     RETURN_NOT_OK(Sync());
-    return !ts3_desc->IsLive();
-  }, MonoDelta::FromSeconds(30), "ts3 is marked as not live"));
+    return catalog_manager().cluster_balancer()->TEST_IsTServerDead("ts3");
+  }, MonoDelta::FromSeconds(30), "The balancer counts ts3 as dead"));
   auto leader_run = RunBalancer();
   ASSERT_FALSE(leader_run.empty());
   for (const auto& decision : leader_run) {
@@ -2074,10 +2073,10 @@ void ClusterBalancerRunTest::ReadReplicaTServerWithoutPlacementUuid() {
 TEST_F(ClusterBalancerRunTest, DoesNotMoveLeadersToSlowTServer) {
   ASSERT_OK(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1", "ts1", "ts1"}));
   tservers_.at("ts3").sends_heartbeats = false;
-  for (int i = 0; i < 35; ++i) {
-    SleepFor(MonoDelta::FromMilliseconds(100));
-    ASSERT_OK(Sync());
-  }
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    RETURN_NOT_OK(Sync());
+    return catalog_manager().cluster_balancer()->TEST_IsTServerQuiet("ts3");
+  }, MonoDelta::FromSeconds(30), "The balancer counts ts3 as quiet"));
   auto decisions = RunBalancer();
   ASSERT_FALSE(decisions.empty());
   for (const auto& decision : decisions) {
@@ -2505,11 +2504,10 @@ TEST_F(ClusterBalancerRunTest, DoesNotMigrateReplicaOnDeadTServer) {
   }));
 
   tservers_.at("ts3").sends_heartbeats = false;
-  auto ts3_desc = ASSERT_RESULT(mini_master_->master()->ts_manager()->LookupTSByUUID("ts3"));
-  ASSERT_OK(WaitFor([this, &ts3_desc]() -> Result<bool> {
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
     RETURN_NOT_OK(Sync());
-    return !ts3_desc->IsLive();
-  }, MonoDelta::FromSeconds(30), "ts3 is marked as not live"));
+    return catalog_manager().cluster_balancer()->TEST_IsTServerDead("ts3");
+  }, MonoDelta::FromSeconds(30), "The balancer counts ts3 as dead"));
   ASSERT_FALSE(HasKind(RunBalancer(), DecisionKind::kAlterTier));
   DropTasks();
 
@@ -3807,7 +3805,8 @@ TEST_F(ClusterBalancerRunRemovedTServerTest, SkipsReplicaOfRemovedTServer) {
     ASSERT_OK(Sync());
     auto desc = ASSERT_RESULT(ts_manager->LookupTSByUUID("ts4"));
     ts4_desc = desc;
-    removable = !desc->IsLive() && !desc->MaybeHasXClusterGuardedLease();
+    removable = !desc->IsLive() && !desc->MaybeHasXClusterGuardedLease() &&
+                ASSERT_RESULT(catalog_manager().cluster_balancer()->TEST_IsTServerDead("ts4"));
   }
   ASSERT_TRUE(removable);
 

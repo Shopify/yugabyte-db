@@ -99,6 +99,12 @@ class ClusterLoadBalancer {
   // Tiered storage, tests only: age every awaiting-report entry past the task deadline.
   void TEST_ExpireTierMigrationsAwaitingReport();
 
+  // Tests only: true when the balancer counts the tserver as dead.
+  Result<bool> TEST_IsTServerDead(const TabletServerId& ts_uuid) const;
+
+  // Tests only: true when the tserver's last heartbeat is too old for it to get leaders.
+  Result<bool> TEST_IsTServerQuiet(const TabletServerId& ts_uuid) const;
+
   bool IsLoadBalancerEnabled() const;
 
   bool CanBalanceGlobalLoad() const;
