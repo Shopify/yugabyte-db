@@ -2098,10 +2098,18 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 		List	   *pathlist;
 		Path	   *bitmapqual;
 		ListCell   *j;
+		List	   *yb_arm_clauses;
 
 		/* Ignore RestrictInfos that aren't ORs */
 		if (!restriction_is_or_clause(rinfo))
 			continue;
+
+		/*
+		 * YB: an LSM index can match a whole OR as an array key, so plan the
+		 * arms without the OR they belong to.
+		 */
+		yb_arm_clauses = rel->is_yb_relation ?
+			list_delete_ptr(list_copy(all_clauses), rinfo) : all_clauses;
 
 		/*
 		 * We must be able to match at least one index to each of the arms of
@@ -2120,13 +2128,13 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 
 				indlist = build_paths_for_OR(root, rel,
 											 andargs,
-											 all_clauses);
+											 yb_arm_clauses);
 
 				/* Recurse in case there are sub-ORs */
 				indlist = list_concat(indlist,
 									  generate_bitmap_or_paths(root, rel,
 															   andargs,
-															   all_clauses));
+															   yb_arm_clauses));
 			}
 			else
 			{
@@ -2138,7 +2146,7 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 
 				indlist = build_paths_for_OR(root, rel,
 											 orargs,
-											 all_clauses);
+											 yb_arm_clauses);
 			}
 
 			/*
@@ -2617,6 +2625,20 @@ classify_index_clause_usage(Path *path, List **clauselist)
 
 
 /*
+ * YB: Is the index clause an array bound derived from an OR of equalities?
+ */
+static bool
+yb_is_or_array_bound(IndexClause *iclause)
+{
+	Expr	   *qual;
+
+	if (!restriction_is_or_clause(iclause->rinfo) || iclause->indexquals == NIL)
+		return false;
+	qual = linitial_node(RestrictInfo, iclause->indexquals)->clause;
+	return IsA(qual, ScalarArrayOpExpr);
+}
+
+/*
  * find_indexpath_quals
  *
  * Given the Path structure for a plain or bitmap indexscan, extract lists
@@ -2662,6 +2684,26 @@ find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
 		foreach(l, ipath->indexclauses)
 		{
 			IndexClause *iclause = (IndexClause *) lfirst(l);
+
+			/*
+			 * YB: Report an OR's arms in place of the OR it bounds as an
+			 * array, as a BitmapOr of the same arms does, so that
+			 * choose_bitmap_and treats the two paths as duplicates.
+			 */
+			if (yb_is_or_array_bound(iclause))
+			{
+				ListCell   *lc;
+
+				foreach(lc, ((BoolExpr *) iclause->rinfo->clause)->args)
+				{
+					if (is_andclause(lfirst(lc)))
+						*quals = list_concat(*quals,
+											 ((BoolExpr *) lfirst(lc))->args);
+					else
+						*quals = lappend(*quals, lfirst(lc));
+				}
+				continue;
+			}
 
 			*quals = lappend(*quals, iclause->rinfo->clause);
 		}
@@ -3192,6 +3234,112 @@ yb_can_pushdown_as_filter(PlannerInfo *root,
 }
 
 /*
+ * Split a binary operator clause into a key and a Const value, commuting
+ * "Const op key".  Returns the operator for (key, value), or InvalidOid.
+ */
+static Oid
+yb_split_const_opclause(Node *clause, Node **key, Node **value)
+{
+	OpExpr	   *op = (OpExpr *) clause;
+
+	if (!is_opclause(clause) || list_length(op->args) != 2)
+		return InvalidOid;
+	*key = linitial(op->args);
+	*value = lsecond(op->args);
+	if (!IsA(*key, Const))
+		return IsA(*value, Const) ? op->opno : InvalidOid;
+	*key = lsecond(op->args);
+	*value = linitial(op->args);
+	return get_commutator(op->opno);
+}
+
+/* Match a disjunction of constant equalities as one LSM array scan key. */
+static IndexClause *
+yb_match_or_to_indexcol(PlannerInfo *root, RestrictInfo *rinfo,
+						int indexcol, IndexOptInfo *index)
+{
+	Node	   *indexkey = NULL;
+	Oid			opno = InvalidOid;
+	Oid			collid = InvalidOid;
+	Oid			elemtype = InvalidOid;
+	List	   *values = NIL;
+	ListCell   *lc;
+	ArrayExpr  *array;
+	ScalarArrayOpExpr *saop;
+	RestrictInfo *derived;
+	IndexClause *iclause;
+
+	foreach(lc, ((BoolExpr *) rinfo->clause)->args)
+	{
+		Node	   *key;
+		Node	   *value;
+		Oid			armop = yb_split_const_opclause(lfirst(lc), &key, &value);
+		Oid			armcollid;
+		Oid			lefttype;
+		Oid			righttype;
+
+		if (!OidIsValid(armop))
+			return NULL;
+		armcollid = lfirst_node(OpExpr, lc)->inputcollid;
+		if (!indexkey)
+		{
+			/*
+			 * A polymorphic operand type, such as anyenum, would become the
+			 * scan key's subtype and not match the array's element type.
+			 */
+			op_input_types(armop, &lefttype, &righttype);
+			/* The scan binds a domain key as the domain, not its base type. */
+			if (IsA(key, RelabelType))
+				lefttype = exprType((Node *) ((RelabelType *) key)->arg);
+			if (!match_index_to_operand(key, indexcol, index) ||
+				get_op_opfamily_strategy(armop, index->opfamily[indexcol]) !=
+				BTEqualStrategyNumber || IsPolymorphicType(righttype) ||
+				!op_strict(armop) || op_volatile(armop) != PROVOLATILE_IMMUTABLE ||
+				!YbIsScanCompatible(lefttype, righttype,
+									false /* is_value_scalar */ , (Datum) 0))
+				return NULL;
+			indexkey = key;
+			opno = armop;
+			collid = armcollid;
+			elemtype = exprType(value);
+			if (!OidIsValid(get_array_type(elemtype)) ||
+				type_is_array_domain(elemtype) || type_is_rowtype(elemtype))
+				return NULL;
+		}
+		else if (armop != opno || armcollid != collid ||
+				 exprType(value) != elemtype || !equal(key, indexkey))
+			return NULL;
+		values = lappend(values, value);
+	}
+
+	array = makeNode(ArrayExpr);
+	array->array_typeid = get_array_type(elemtype);
+	array->element_typeid = elemtype;
+	array->array_collid = collid;
+	array->elements = values;
+	array->location = -1;
+
+	saop = makeNode(ScalarArrayOpExpr);
+	saop->opno = opno;
+	saop->opfuncid = get_opcode(opno);
+	saop->useOr = true;
+	saop->inputcollid = collid;
+	saop->location = -1;
+	saop->args = list_make2(indexkey, eval_const_expressions(root, (Node *) array));
+	if (yb_hash_code_on_left(saop))
+		return NULL;
+
+	derived = make_restrictinfo(root, (Expr *) saop, rinfo->is_pushed_down,
+								rinfo->outerjoin_delayed, false,
+								rinfo->security_level, rinfo->required_relids,
+								rinfo->outer_relids, rinfo->nullable_relids);
+	iclause = match_saopclause_to_indexcol(root, derived, indexcol, index);
+	if (iclause)
+		iclause->rinfo = rinfo; /* The derived qual enforces the whole OR. */
+	return iclause;
+}
+
+/*
  * match_clause_to_indexcol()
  *	  Determine whether a restriction clause matches a column of an index,
  *	  and if so, build an IndexClause node describing the details.
@@ -3273,6 +3421,15 @@ match_clause_to_indexcol(PlannerInfo *root,
 	 */
 	if (clause == NULL)
 		return NULL;
+
+	/* YB: LSM can bind an OR of equalities on one key as an array key. */
+	if (index->relam == LSM_AM_OID && index->amsearcharray &&
+		restriction_is_or_clause(rinfo))
+	{
+		iclause = yb_match_or_to_indexcol(root, rinfo, indexcol, index);
+		if (iclause)
+			return iclause;
+	}
 
 	/* First check for boolean-index cases. */
 	opfamily = index->opfamily[indexcol];
