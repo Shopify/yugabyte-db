@@ -4,6 +4,7 @@
     report.py run.csv              one run, one column per window between marks
     report.py base.csv new.csv     two runs side by side, with deltas, for windows both have
     report.py --balancer run.csv   load balancer per minute, the last 10 minutes
+    report.py --zones run.csv      replicas/leaders per zone per minute, the last 10 minutes
 
 A window is a stretch of rows with the same phase (the label of the last `mark`). Counters
 are reported as rates over the window, latency sums as means, gauges as mean/last.
@@ -223,14 +224,46 @@ def print_balancer(path, last):
                 (rows[-last:] if last > 0 else rows))
 
 
+def print_zones(path, last):
+    """One row per zone, one column per minute: replicas/leaders."""
+    minutes = OrderedDict()  # minute -> {metric: last value in that minute}
+    prev_elapsed = -1.0
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            elapsed = float(row["elapsed_sec"])
+            if elapsed < prev_elapsed:
+                minutes = OrderedDict()
+            prev_elapsed = elapsed
+            if row["metric"].startswith("bench_zone_"):
+                minute = int(row["epoch_ms"]) // 60000
+                minutes.setdefault(minute, {})[row["metric"]] = float(row["value"])
+    shown = list(minutes)[-last:] if last > 0 else list(minutes)
+    zones = sorted({m[len("bench_zone_"):-len("_tablets")]
+                    for values in minutes.values() for m in values if m.endswith("_tablets")})
+
+    def cell(values, names):
+        return "%d/%d" % tuple(
+            sum(values.get("bench_zone_%s_%s" % (zone, kind), 0) for zone in names)
+            for kind in ("tablets", "leaders"))
+
+    table = [["replicas/leaders"] + [
+        time.strftime("%H:%M", time.localtime(minute * 60)) for minute in shown]]
+    for zone in zones:
+        table.append([zone] + [cell(minutes[minute], [zone]) for minute in shown])
+    table.append(["total"] + [cell(minutes[minute], zones) for minute in shown])
+    print_table(table)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("csv", nargs="+", help="one CSV, or base and new")
     parser.add_argument("--balancer", action="store_true",
                         help="load balancer per minute: requests received/applied, runs, s/run")
+    parser.add_argument("--zones", action="store_true",
+                        help="replicas/leaders per zone per minute")
     parser.add_argument("--last", type=int, default=10,
-                        help="with --balancer, minutes to print; 0 for the whole run")
+                        help="with --balancer or --zones, minutes to print; 0 for the whole run")
     args = parser.parse_args()
     if len(args.csv) > 2:
         parser.error("at most two CSVs")
@@ -238,6 +271,11 @@ def main():
         if len(args.csv) != 1:
             parser.error("--balancer takes one CSV")
         print_balancer(args.csv[0], args.last)
+        return 0
+    if args.zones:
+        if len(args.csv) != 1:
+            parser.error("--zones takes one CSV")
+        print_zones(args.csv[0], args.last)
         return 0
     if len(args.csv) == 1:
         print_single(load(args.csv[0]))
