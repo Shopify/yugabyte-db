@@ -806,9 +806,15 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
       Txn* txn, Table* table, const PgsqlWriteRequestMsg& request, PgsqlResponseMsg* response,
       rpc::Sidecars* sidecars, HybridTime snapshot, LockWait* wait = nullptr) {
     ThreadSafeArena arena;
-    auto sub = txn->subtransaction;
-    sub.subtransaction_id = txn->current_subtransaction;
-    TransactionOperationContext context(txn->metadata.transaction_id, std::move(sub), this);
+    const auto table_id = request.table_id().ToBuffer();
+    // As in DoReadSql: the rows this write reads can have provisional versions only if this
+    // transaction wrote to the table before.
+    TransactionOperationContext context;
+    if (txn->touched.contains(table_id)) {
+      auto sub = txn->subtransaction;
+      sub.subtransaction_id = txn->current_subtransaction;
+      context = TransactionOperationContext(txn->metadata.transaction_id, std::move(sub), this);
+    }
     docdb::DocOperations operations;
     auto operation =
         std::make_unique<docdb::PgsqlWriteOperation>(request, table->context, context, sidecars);
@@ -825,10 +831,12 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
             operations, pairs.read_pairs(), metrics_holder_, IsolationLevel::SNAPSHOT_ISOLATION,
             ROW_MARK_ABSENT, true, false, CoarseTimePoint::max(),
             dockv::PartialRangeKeyIntents::kTrue, &locks_));
-    RETURN_NOT_OK(Resolve(
-        operations, docdb::FAIL_ON_CONFLICT, pairs, write_time,
-        ReadTime(*txn, write_time, snapshot).read, *txn, *table, request.table_id().ToBuffer(),
-        &locks.lock_batch, wait));
+    const auto read_time = ReadTime(*txn, write_time, snapshot).read;
+    if (MayConflict(*txn, table_id, read_time)) {
+      RETURN_NOT_OK(Resolve(
+          operations, docdb::FAIL_ON_CONFLICT, pairs, write_time, read_time, *txn, *table,
+          table_id, &locks.lock_batch, wait));
+    }
     ScopedRWOperation pending(&operations_, CoarseTimePoint::max());
     RETURN_NOT_OK(pending);
     docdb::DocWriteBatch doc_batch(table->DB(), docdb::InitMarkerBehavior::kOptional, pending);
@@ -844,7 +852,18 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
     SCHECK(!restart.is_valid(), NotSupported, "Native write requested a read restart");
     if (response->status() != PgsqlResponsePB::PGSQL_STATUS_OK) return Status::OK();
     doc_batch.MoveToWriteBatchPB(&pairs);
-    return WriteIntents(txn, table, pairs, write_time, request.table_id().ToBuffer());
+    return WriteIntents(txn, table, pairs, write_time, table_id);
+  }
+
+  // Whether a write or row lock by `txn` on this table, reading at read_time, has anything to
+  // conflict with: another unfinished transaction's intents there, or a record committed after
+  // read_time. A finished transaction's intents are gone (Forget) and commits are the only
+  // writers of regular records, so with neither the resolver would scan and find nothing.
+  bool MayConflict(const Txn& txn, const TableId& table_id, HybridTime read_time) const {
+    const auto writers = unfinished_writers_.find(table_id);
+    const size_t own = txn.touched.contains(table_id);
+    return (writers != unfinished_writers_.end() && writers->second > own) ||
+           last_commit_ > read_time;
   }
 
   // The manager's callbacks are inline, so FAIL_ON_CONFLICT never leaves a resolver in flight.
@@ -855,6 +874,7 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
       const docdb::LWKeyValueWriteBatchPB& pairs, HybridTime write_time, HybridTime read_time,
       const Txn& txn, const Table& table, const TableId& table_id, docdb::LockBatch* lock_batch,
       LockWait* wait) {
+    TEST_SYNC_POINT("PgLocalTxnStore::ResolveConflicts");
     RequestScope scope;
     std::optional<Result<HybridTime>> resolution;
     std::vector<TransactionId> blockers;
@@ -1040,12 +1060,15 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
             IsolationLevel::SNAPSHOT_ISOLATION, row_mark, true, false, CoarseTimePoint::max(),
             dockv::PartialRangeKeyIntents::kTrue, &locks_));
     const auto wait_policy = pairs.has_wait_policy() ? pairs.wait_policy() : WAIT_BLOCK;
-    RETURN_NOT_OK(Resolve(
-        no_operations,
-        wait_policy == WAIT_SKIP ? docdb::SKIP_ON_CONFLICT : docdb::FAIL_ON_CONFLICT, pairs,
-        write_time, read_time, *txn, *table, request.table_id().ToBuffer(), &locks.lock_batch,
-        wait_policy == WAIT_BLOCK ? wait : nullptr));
-    return WriteIntents(txn, table, pairs, write_time, request.table_id().ToBuffer());
+    const auto table_id = request.table_id().ToBuffer();
+    if (MayConflict(*txn, table_id, read_time)) {
+      RETURN_NOT_OK(Resolve(
+          no_operations,
+          wait_policy == WAIT_SKIP ? docdb::SKIP_ON_CONFLICT : docdb::FAIL_ON_CONFLICT, pairs,
+          write_time, read_time, *txn, *table, table_id, &locks.lock_batch,
+          wait_policy == WAIT_BLOCK ? wait : nullptr));
+    }
+    return WriteIntents(txn, table, pairs, write_time, table_id);
   }
 
 
@@ -1187,7 +1210,8 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
     SCHECK(
         !request.has_index_request(), NotSupported,
         "Nested application index reads require separate column-family storage");
-    auto* table = VERIFY_RESULT(Find(request.table_id().ToBuffer()));
+    const auto table_id = request.table_id().ToBuffer();
+    auto* table = VERIFY_RESULT(Find(table_id));
     SCHECK_EQ(
         request.schema_version(), table->schema_version, InvalidArgument,
         "Native SQL schema version mismatch");
@@ -1289,8 +1313,17 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
     read_data.deadline = deadline;
     ScopedRWOperation pending(&operations_, deadline);
     RETURN_NOT_OK(pending);
-    TransactionOperationContext context(
-        txn->metadata.transaction_id, SubTransactionMetadata(txn->subtransaction), this);
+    // Only this transaction's own provisional records can be visible to it. Another
+    // transaction's are uncommitted, or were applied and removed when it committed (Forget), and
+    // requests are served one at a time. So a table this transaction has not written is read
+    // without opening its intents family.
+    bool own_intents = txn->touched.contains(table_id);
+    TEST_SYNC_POINT_CALLBACK("PgLocalTxnStore::ReadOwnIntents", &own_intents);
+    TransactionOperationContext context;
+    if (own_intents) {
+      context = TransactionOperationContext(
+          txn->metadata.transaction_id, SubTransactionMetadata(txn->subtransaction), this);
+    }
     docdb::PgsqlReadOperationData data{
         .read_operation_data = read_data,
         .is_explicit_request_read_time = true,
@@ -1360,6 +1393,9 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
   // of the store. Chunks are unsynced and removal starts only once the apply is complete, so until
   // the status record is deleted a crash leaves recovery to reclaim whatever remains.
   Status ReclaimIntents(const Txn& txn, const TableId& table_id) {
+    if (txn.pb.status() == TransactionStatus::COMMITTED) {
+      last_commit_.MakeAtLeast(HybridTime(txn.pb.commit_ht()));
+    }
     const auto families = FamiliesOf(table_id);
     if (!families) return Status::OK();
     const auto& id = txn.metadata.transaction_id;
@@ -1784,6 +1820,8 @@ class PgLocalTxnStore::Impl : public TransactionStatusManager {
   size_t unflushed_total_ = 0;
   // Unfinished transactions that have written intents to each table.
   std::unordered_map<TableId, size_t> unfinished_writers_;
+  // The latest commit that applied records to a table; no regular record is newer.
+  HybridTime last_commit_ = HybridTime::kMin;
   tablet::ScopedTabletMetrics metrics_;
   std::shared_ptr<tablet::TabletMetricsHolder> metrics_holder_ =
       std::make_shared<tablet::TabletMetricsHolder>(false, &metrics_, nullptr);

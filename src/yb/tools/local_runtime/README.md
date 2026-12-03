@@ -106,6 +106,12 @@ use the backend's read point, chosen like PgClientSession: a new read_time_seria
 current clock, so REPEATABLE READ keeps one snapshot and READ COMMITTED gets one per statement.
 SERIALIZABLE is rejected rather than weakened. There is no wait queue or deadlock detection.
 
+Requests are served one at a time, and a transaction's commit applies and removes its intents
+before it returns. So only a transaction's own intents can be visible to it: a read opens a
+table's intents family only once its transaction has written to that table. A write or row lock
+runs conflict resolution only when something could conflict: another unfinished transaction has
+intents in the table, or some transaction committed after the writer's read time.
+
 Catalog changes, catalog row locks, and object locks stronger than ROW EXCLUSIVE take one
 exclusive lease until COMMIT/ROLLBACK or backend retirement. It is granted only while no other
 backend has an open SQL transaction, and other backends' SQL fails with a serialization error

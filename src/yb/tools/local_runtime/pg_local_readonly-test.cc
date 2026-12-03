@@ -2584,6 +2584,102 @@ TEST_F(ReadonlyPgServerTest, SharedMemoryRequestsStayOnExchange) {
   ASSERT_EQ(after.fallback_requests, before.fallback_requests);
 }
 
+// A write or row lock is checked for conflicts only when something could conflict with it:
+// another transaction with unfinished writes to the table, or a commit after its read time.
+TEST_F(ReadonlyPgServerTest, ConflictsAreResolvedOnlyAgainstOtherWriters) {
+  auto server = ASSERT_RESULT(
+      ReadonlyPgServer::Start(
+          GetTestPath("conflict-resolution"), Snapshot(), AllocateFreePort(),
+          CatalogMode::kSerializedTransactions));
+  auto c = ASSERT_RESULT(Connect(*server));
+  auto other = ASSERT_RESULT(Connect(*server));
+  ASSERT_OK(c.Execute("CREATE TABLE solo(k bigint PRIMARY KEY,v bigint NOT NULL)"));
+  ASSERT_OK(c.Execute("INSERT INTO solo SELECT g, g FROM generate_series(1, 10) g"));
+  std::atomic<int> resolved{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("PgLocalTxnStore::ResolveConflicts", [&](void*) { ++resolved; });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([&] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+
+  ASSERT_OK(c.Execute("BEGIN"));
+  ASSERT_OK(c.Execute("UPDATE solo SET v=v+100 WHERE k=1"));
+  ASSERT_OK(c.Execute("INSERT INTO solo VALUES(11,11)"));
+  ASSERT_EQ(ASSERT_RESULT(c.FetchRow<int64_t>("SELECT v FROM solo WHERE k=2 FOR UPDATE")), 2);
+  ASSERT_OK(c.Execute("DELETE FROM solo WHERE k=3"));
+  ASSERT_OK(c.Execute("COMMIT"));
+  ASSERT_EQ(resolved.load(), 0);
+  ASSERT_EQ(ASSERT_RESULT(c.FetchRow<int64_t>("SELECT sum(v)::bigint FROM solo")), 163);
+
+  // Another transaction's unfinished write to the table, on a different row.
+  ASSERT_OK(other.Execute("BEGIN"));
+  ASSERT_OK(other.Execute("UPDATE solo SET v=0 WHERE k=5"));
+  ASSERT_OK(c.Execute("UPDATE solo SET v=60 WHERE k=6"));
+  ASSERT_GT(resolved.load(), 0);
+  ASSERT_OK(other.Execute("ROLLBACK"));
+
+  // A commit after this transaction's snapshot: its stale write is refused.
+  ASSERT_OK(c.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(c.FetchRow<int64_t>("SELECT v FROM solo WHERE k=7")), 7);
+  ASSERT_OK(other.Execute("UPDATE solo SET v=70 WHERE k=7"));
+  const auto before = resolved.load();
+  ASSERT_NOK(c.Execute("UPDATE solo SET v=71 WHERE k=7"));
+  ASSERT_GT(resolved.load(), before);
+  ASSERT_OK(c.Execute("ROLLBACK"));
+  ASSERT_EQ(ASSERT_RESULT(c.FetchRow<int64_t>("SELECT v FROM solo WHERE k=7")), 70);
+}
+
+// A read opens a table's provisional records only once its own transaction has written there;
+// no other transaction's can be visible to it.
+TEST_F(ReadonlyPgServerTest, ReadsOpenProvisionalRecordsOnlyAfterOwnWrites) {
+  auto server = ASSERT_RESULT(
+      ReadonlyPgServer::Start(
+          GetTestPath("own-intents"), Snapshot(), AllocateFreePort(),
+          CatalogMode::kSerializedTransactions));
+  auto c = ASSERT_RESULT(Connect(*server));
+  auto other = ASSERT_RESULT(Connect(*server));
+  ASSERT_OK(c.Execute("CREATE TABLE own_a(k bigint PRIMARY KEY,v bigint NOT NULL)"));
+  ASSERT_OK(c.Execute("CREATE TABLE own_b(k bigint PRIMARY KEY,v bigint NOT NULL)"));
+  ASSERT_OK(c.Execute("INSERT INTO own_a SELECT g, g FROM generate_series(1, 5) g"));
+  ASSERT_OK(c.Execute("INSERT INTO own_b SELECT g, g FROM generate_series(1, 5) g"));
+  // How many of a query's reads opened the intents, and how many did not.
+  std::atomic<int> with{0}, without{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("PgLocalTxnStore::ReadOwnIntents", [&](void* arg) {
+    ++(*static_cast<bool*>(arg) ? with : without);
+  });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([&] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  // Runs the query and returns its value, negated if its reads did not open the intents.
+  const auto read = [&](pgwrapper::PGConn& connection, const std::string& query) -> int64_t {
+    with = without = 0;
+    const auto value = connection.FetchRow<int64_t>(query);
+    if (!value.ok() || (with > 0) == (without > 0)) return 0;
+    return with > 0 ? *value : -*value;
+  };
+
+  ASSERT_OK(c.Execute("BEGIN"));
+  ASSERT_EQ(read(c, "SELECT v FROM own_a WHERE k=1"), -1);
+  ASSERT_OK(c.Execute("UPDATE own_a SET v=100 WHERE k=1"));
+  ASSERT_EQ(read(c, "SELECT v FROM own_a WHERE k=1"), 100);
+  ASSERT_EQ(read(c, "SELECT v FROM own_b WHERE k=1"), -1);
+  // Another backend sees neither the uncommitted row nor a reason to look for it.
+  ASSERT_EQ(read(other, "SELECT v FROM own_a WHERE k=1"), -1);
+  ASSERT_OK(c.Execute("SAVEPOINT s"));
+  ASSERT_OK(c.Execute("INSERT INTO own_b VALUES(6,6)"));
+  ASSERT_EQ(read(c, "SELECT count(*) FROM own_b"), 6);
+  ASSERT_OK(c.Execute("ROLLBACK TO SAVEPOINT s"));
+  ASSERT_EQ(read(c, "SELECT count(*) FROM own_b"), 5);
+  ASSERT_OK(c.Execute("COMMIT"));
+  ASSERT_EQ(read(c, "SELECT v FROM own_a WHERE k=1"), -100);
+  ASSERT_EQ(read(other, "SELECT v FROM own_a WHERE k=1"), -100);
+}
+
 TEST_F(ReadonlyPgServerTest, SchemaLifecycle) {
   const auto path = GetTestPath("schema-lifecycle");
   auto server = ASSERT_RESULT(
