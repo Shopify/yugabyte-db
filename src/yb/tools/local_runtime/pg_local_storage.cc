@@ -11,6 +11,7 @@
 #include "yb/tools/local_runtime/pg_local_storage.h"
 
 #include <charconv>
+#include <condition_variable>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -20,11 +21,14 @@
 #include "yb/dockv/doc_key.h"
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/iterator.h"
+#include "yb/rocksdb/listener.h"
 #include "yb/rocksdb/write_batch.h"
 #include "yb/tablet/tablet_options.h"
 #include "yb/util/env_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/thread.h"
 #include "yb/util/tostring.h"
 
 DEFINE_NON_RUNTIME_uint64(local_runtime_churn_write_buffer_bytes, 8ULL * 1024 * 1024,
@@ -33,6 +37,11 @@ DEFINE_NON_RUNTIME_uint64(local_runtime_churn_write_buffer_bytes, 8ULL * 1024 * 
 DEFINE_NON_RUNTIME_uint64(local_runtime_max_wal_bytes, 256ULL * 1024 * 1024,
     "WAL size past which families holding data in the oldest log are flushed so it can be "
     "deleted. 0 never forces a flush and leaves table and catalog rows uncompacted.");
+DEFINE_NON_RUNTIME_uint64(local_runtime_obsolete_file_purge_ms, 250,
+    "How long after a flush or compaction its obsolete files are looked for and deleted. One "
+    "search then covers every job that finished in that time, and the WAL can pass "
+    "--local_runtime_max_wal_bytes by what is written meanwhile. 0 searches as each job "
+    "finishes, which walks every column family once per job.");
 
 namespace yb::local_runtime {
 namespace {
@@ -76,7 +85,79 @@ Result<HybridTime> ParseTime(const std::string& value) {
 
 }  // namespace
 
+// RocksDB looks for obsolete files as each flush or compaction finishes, and the search walks
+// every column family's files while it holds the DB mutex. A forced flush is one job for every
+// family holding the oldest log, thousands here, so the searches cost more than the flushes and
+// held up writers. RocksDB skips the search while file deletions are disabled. This keeps them
+// disabled and enables them for a moment, which runs one search and deletes what it finds, an
+// interval after jobs finish, and once more an interval later for files a reader still pinned.
+class PgLocalStorage::ObsoleteFiles : public rocksdb::EventListener {
+ public:
+  explicit ObsoleteFiles(std::chrono::milliseconds interval) : interval_(interval) {}
+
+  Status Start(rocksdb::DB* db) {
+    RETURN_NOT_OK(db->DisableFileDeletions());
+    db_ = db;
+    return Thread::Create("local-storage", "obsolete-files", &ObsoleteFiles::Run, this, &thread_);
+  }
+
+  // Leaves nothing obsolete in the directory, and deletions enabled for the close.
+  void Stop() {
+    if (!db_) return;
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    changed_.notify_one();
+    if (thread_) {
+      WARN_NOT_OK(ThreadJoiner(thread_.get()).Join(), "Stopping obsolete file thread");
+    }
+    WARN_NOT_OK(db_->EnableFileDeletions(true), "Deleting obsolete local storage files");
+    db_ = nullptr;
+  }
+
+  void Note() {
+    TEST_SYNC_POINT("PgLocalStorage::ObsoleteFilesPending");
+    {
+      std::lock_guard lock(mutex_);
+      pending_ = 2;
+    }
+    changed_.notify_one();
+  }
+
+  void OnFlushCompleted(rocksdb::DB*, const rocksdb::FlushJobInfo&) override { Note(); }
+  void OnCompactionCompleted(rocksdb::DB*, const rocksdb::CompactionJobInfo&) override { Note(); }
+
+ private:
+  void Run() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      changed_.wait(lock, [this] { return stopping_ || pending_ > 0; });
+      // One search then covers every job that finishes meanwhile.
+      const bool stopping = changed_.wait_for(lock, interval_, [this] { return stopping_; });
+      if (stopping) return;
+      --pending_;
+      lock.unlock();
+      // A job that finishes between the two calls searches for itself.
+      auto status = db_->EnableFileDeletions(false);
+      if (status.ok()) status = db_->DisableFileDeletions();
+      WARN_NOT_OK(status, "Deleting obsolete local storage files");
+      TEST_SYNC_POINT("PgLocalStorage::ObsoleteFilesDeleted");
+      lock.lock();
+    }
+  }
+
+  const std::chrono::milliseconds interval_;
+  rocksdb::DB* db_ = nullptr;
+  scoped_refptr<Thread> thread_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  int pending_ = 0;
+  bool stopping_ = false;
+};
+
 PgLocalStorage::~PgLocalStorage() {
+  if (obsolete_files_) obsolete_files_->Stop();
   if (!db_) return;
   // Families are never flushed, so their memtables hold the store's resident data.
   std::map<std::string, uint64_t> bytes;
@@ -149,6 +230,10 @@ Status PgLocalStorage::Initialize(const std::string& directory, const std::strin
     }
   }
   regular_options_.max_total_wal_size = max_wal_bytes;
+  if (const auto purge_ms = FLAGS_local_runtime_obsolete_file_purge_ms) {
+    obsolete_files_ = std::make_shared<ObsoleteFiles>(std::chrono::milliseconds(purge_ms));
+    regular_options_.listeners.push_back(obsolete_files_);
+  }
   // Each regular SST gets a fixed 64 KiB bloom filter block. Forced flushes write a small file for
   // every family holding the oldest log, so the filters dwarf the data and crowd the block cache,
   // while each family has only a few files for a filter to skip. Files without a filter are read
@@ -171,6 +256,7 @@ Status PgLocalStorage::Initialize(const std::string& directory, const std::strin
   rocksdb::DB* db;
   RETURN_NOT_OK(rocksdb::DB::Open(regular_options_, directory, descriptors, &handles, &db));
   db_.reset(db);
+  if (obsolete_files_) RETURN_NOT_OK(obsolete_files_->Start(db));
   for (auto* handle : handles)
     families_.emplace(handle->GetName(), std::unique_ptr<rocksdb::ColumnFamilyHandle>(handle));
   SCHECK(families_.contains(kMetadataFamily), NotSupported, "Missing shared storage format");
@@ -242,6 +328,8 @@ Status PgLocalStorage::DropFamily(const std::string& name) {
   failure_ = db_->DropColumnFamily(it->second.get());
   RETURN_NOT_OK(Status(failure_));
   families_.erase(it);
+  // The family's files are obsolete now, and no flush or compaction says so.
+  if (obsolete_files_) obsolete_files_->Note();
   return Status::OK();
 }
 

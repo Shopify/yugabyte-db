@@ -25,8 +25,10 @@
 #include "yb/dockv/doc_key.h"
 #include "yb/rocksdb/db.h"
 #include "yb/tablet/tablet_options.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/sync_point.h"
@@ -38,6 +40,7 @@
 DECLARE_uint64(local_runtime_churn_write_buffer_bytes);
 DECLARE_uint64(local_runtime_intents_memtable_budget_bytes);
 DECLARE_uint64(local_runtime_max_wal_bytes);
+DECLARE_uint64(local_runtime_obsolete_file_purge_ms);
 
 namespace yb::local_runtime {
 namespace {
@@ -377,6 +380,9 @@ TEST_F(PgLocalTxnStoreTest, FlushedIntentsStayCorrect) {
 TEST_F(PgLocalTxnStoreTest, WalStaysBounded) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_max_wal_bytes) = 256 * 1024;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_churn_write_buffer_bytes) = 64 * 1024;
+  // A flushed log counts against the cap until it is deleted. The cap here is a thousandth of the
+  // default, so the wait before deleting is scaled down with it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_obsolete_file_purge_ms) = 1;
   store_.reset();
   store_ = ASSERT_RESULT(PgLocalTxnStore::Open(path_));
   std::vector<Row> original, latest;
@@ -408,6 +414,59 @@ TEST_F(PgLocalTxnStoreTest, WalStaysBounded) {
   store_ = ASSERT_RESULT(PgLocalTxnStore::Open(path_));
   const auto reader = ASSERT_RESULT(store_->Begin());
   ASSERT_EQ(ASSERT_RESULT(Rows(reader)), latest);
+}
+
+// Forced flushes come one job for each family holding the oldest log. One search for obsolete
+// files covers a burst of them, and the flushed logs are deleted.
+TEST_F(PgLocalTxnStoreTest, ObsoleteFilesAreDeletedInBatches) {
+  constexpr int kTables = 24;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_max_wal_bytes) = 64 * 1024;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_obsolete_file_purge_ms) = 300;
+  std::atomic<int> jobs{0}, searches{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("PgLocalStorage::ObsoleteFilesPending", [&](void*) { ++jobs; });
+  sync->SetCallBack("PgLocalStorage::ObsoleteFilesDeleted", [&](void*) { ++searches; });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([&] {
+    store_.reset();
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  store_.reset();
+  store_ = ASSERT_RESULT(PgLocalTxnStore::Open(path_));
+  std::vector<TableId> tables;
+  for (int i = 0; i != kTables; ++i) {
+    tables.push_back(Format("wide$0", i));
+    ASSERT_OK(store_->CreateTable(tables.back(), schema_, 1));
+  }
+  const auto log_bytes = [this] {
+    uintmax_t bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(path_)) {
+      std::error_code error;
+      if (entry.path().extension() == ".log") bytes += entry.file_size(error);
+    }
+    return bytes;
+  };
+  int64_t round = 0;
+  const auto write_round = [&]() -> Status {
+    ++round;
+    const auto txn = VERIFY_RESULT(store_->Begin());
+    for (const auto& table : tables) {
+      RETURN_NOT_OK(Put(store_.get(), txn, schema_, table, round, round));
+    }
+    return store_->Commit(txn);
+  };
+  while (round < 60) ASSERT_OK(write_round());
+  // Each pass over the cap flushed every table that held the oldest log.
+  ASSERT_GE(jobs.load(), kTables);
+  // RocksDB compares the WAL with its cap on a write, so a few more follow the search.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(write_round());
+        return searches.load() > 0 && log_bytes() <= 4 * 64 * 1024;
+      },
+      20s, "flushed logs deleted"));
+  ASSERT_LE(searches.load() * 4, jobs.load());
 }
 
 TEST_F(PgLocalTxnStoreTest, StatementLimitsAndPaging) {

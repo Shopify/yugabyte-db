@@ -68,6 +68,9 @@ class PgLocalStorage {
   uint64_t synced_writes_ = 0;
   // Creating or dropping a family also syncs the MANIFEST.
   uint64_t family_changes_ = 0;
+  class ObsoleteFiles;
+  // Also one of the DB's listeners, so it outlives db_.
+  std::shared_ptr<ObsoleteFiles> obsolete_files_;
   std::unique_ptr<rocksdb::DB> db_;
   std::unordered_map<std::string, std::unique_ptr<rocksdb::ColumnFamilyHandle>> families_;
   HybridTime clock_ = HybridTime::kInitial;

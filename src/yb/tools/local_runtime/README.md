@@ -233,7 +233,11 @@ metadata families use small write buffers (--local_runtime_churn_write_buffer_by
 largest intents families are flushed once unflushed intents exceed
 --local_runtime_intents_memtable_budget_bytes: removed intents otherwise stay in memtables beside
 their tombstones. Past --local_runtime_max_wal_bytes of WAL, every family holding the oldest log is
-flushed so it can be deleted. All families use universal compaction without a filter, which merges
+flushed so it can be deleted. RocksDB searches for obsolete files as each flush or compaction
+finishes, walking every family under the DB mutex, which for thousands of forced flushes cost more
+than the flushes. File deletions therefore stay disabled, which skips that search, and are enabled
+for one search --local_runtime_obsolete_file_purge_ms after a job; the WAL can pass its cap by
+what is written meanwhile. All families use universal compaction without a filter, which merges
 files and keeps every version, and SSTs carry no bloom filter: forced flushes write a small file
 per family, which a fixed 64 KiB filter block would dwarf. Synced writes are commits, catalog
 changes, sequence state and table creation; aborts and savepoint rollbacks are not synced.
