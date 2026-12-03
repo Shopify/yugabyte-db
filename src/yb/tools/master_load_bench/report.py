@@ -5,6 +5,7 @@
     report.py base.csv new.csv     two runs side by side, with deltas, for windows both have
     report.py --balancer run.csv   load balancer per minute, the last 10 minutes
     report.py --zones run.csv      replicas/leaders per zone per minute, the last 10 minutes
+    report.py --balancer --zones run.csv   both in one table
 
 A window is a stretch of rows with the same phase (the label of the last `mark`). Counters
 are reported as rates over the window, latency sums as means, gauges as mean/last.
@@ -191,8 +192,8 @@ def print_pair(base, new, base_name, new_name):
 BALANCER_REQUESTS = ["AddServer", "RemoveServer", "LeaderStepDown", "DeleteTablet"]
 
 
-def print_balancer(path, last):
-    """One row per minute: requests received/applied, balancer runs and seconds per run."""
+def balancer_section(path):
+    """Requests received/applied, balancer runs and seconds per run, per minute."""
     minutes = OrderedDict()  # minute -> {metric: last value in that minute}
     prev_elapsed = -1.0
     with open(path, newline="") as f:
@@ -205,12 +206,12 @@ def print_balancer(path, last):
             if metric.startswith(("bench_balancer_", "load_balancer_duration_")):
                 minute = int(row["epoch_ms"]) // 60000
                 minutes.setdefault(minute, {})[metric] = float(row["value"])
-    rows = []
+    columns = OrderedDict()
     prev = {}
     for minute, values in minutes.items():
         def diff(metric):
             return values.get(metric, prev.get(metric, 0.0)) - prev.get(metric, 0.0)
-        cells = [time.strftime("%H:%M", time.localtime(minute * 60))]
+        cells = []
         for request in BALANCER_REQUESTS:
             cells.append("%d/%d" % (diff("bench_balancer_%s_received_total" % request),
                                     diff("bench_balancer_%s_applied_total" % request)))
@@ -218,14 +219,13 @@ def print_balancer(path, last):
         cells.append("%d" % runs)
         cells.append("%.2f" % (diff("load_balancer_duration_sum") / runs / 1000.0) if runs
                      else "-")
-        rows.append(cells)
+        columns[minute] = cells
         prev.update(values)
-    print_table([["time"] + BALANCER_REQUESTS + ["runs", "s/run"]] +
-                (rows[-last:] if last > 0 else rows))
+    return "received/applied", BALANCER_REQUESTS + ["runs", "s/run"], columns
 
 
-def print_zones(path, last):
-    """One row per zone, one column per minute: replicas/leaders."""
+def zones_section(path):
+    """Replicas/leaders per zone, per minute."""
     minutes = OrderedDict()  # minute -> {metric: last value in that minute}
     prev_elapsed = -1.0
     with open(path, newline="") as f:
@@ -237,7 +237,6 @@ def print_zones(path, last):
             if row["metric"].startswith("bench_zone_"):
                 minute = int(row["epoch_ms"]) // 60000
                 minutes.setdefault(minute, {})[row["metric"]] = float(row["value"])
-    shown = list(minutes)[-last:] if last > 0 else list(minutes)
     zones = sorted({m[len("bench_zone_"):-len("_tablets")]
                     for values in minutes.values() for m in values if m.endswith("_tablets")})
 
@@ -246,11 +245,25 @@ def print_zones(path, last):
             sum(values.get("bench_zone_%s_%s" % (zone, kind), 0) for zone in names)
             for kind in ("tablets", "leaders"))
 
-    table = [["replicas/leaders"] + [
-        time.strftime("%H:%M", time.localtime(minute * 60)) for minute in shown]]
-    for zone in zones:
-        table.append([zone] + [cell(minutes[minute], [zone]) for minute in shown])
-    table.append(["total"] + [cell(minutes[minute], zones) for minute in shown])
+    columns = OrderedDict(
+        (minute, [cell(values, [zone]) for zone in zones] + [cell(values, zones)])
+        for minute, values in minutes.items())
+    return "replicas/leaders", zones + ["total"], columns
+
+
+def print_sections(sections, last):
+    """One table, one column per minute; each section starts with a row of the minutes."""
+    minutes = sorted({minute for _, _, columns in sections for minute in columns})
+    shown = minutes[-last:] if last > 0 else minutes
+    table = []
+    for label, names, columns in sections:
+        if table:
+            table.append([""] * (len(shown) + 1))
+        table.append([label] + [
+            time.strftime("%H:%M", time.localtime(minute * 60)) for minute in shown])
+        for i, name in enumerate(names):
+            table.append([name] + [
+                columns[minute][i] if minute in columns else "-" for minute in shown])
     print_table(table)
 
 
@@ -267,15 +280,15 @@ def main():
     args = parser.parse_args()
     if len(args.csv) > 2:
         parser.error("at most two CSVs")
-    if args.balancer:
+    if args.balancer or args.zones:
         if len(args.csv) != 1:
-            parser.error("--balancer takes one CSV")
-        print_balancer(args.csv[0], args.last)
-        return 0
-    if args.zones:
-        if len(args.csv) != 1:
-            parser.error("--zones takes one CSV")
-        print_zones(args.csv[0], args.last)
+            parser.error("--balancer and --zones take one CSV")
+        sections = []
+        if args.balancer:
+            sections.append(balancer_section(args.csv[0]))
+        if args.zones:
+            sections.append(zones_section(args.csv[0]))
+        print_sections(sections, args.last)
         return 0
     if len(args.csv) == 1:
         print_single(load(args.csv[0]))
