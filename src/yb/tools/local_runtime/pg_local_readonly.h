@@ -33,9 +33,11 @@ struct SharedMemoryUse {
 // Uses process-global PgWrapper flags; run each instance in its own process.
 class ReadonlyPgServer {
  public:
+  // PostgreSQL listens on sql_address and trusts every connection unless --ysql_hba_conf_csv says
+  // otherwise, so anything but a loopback address must be reachable by trusted clients only.
   static Result<std::unique_ptr<ReadonlyPgServer>> Start(
       const std::string& directory, const std::string& catalog_snapshot, uint16_t sql_port,
-      CatalogMode mode = CatalogMode::kFrozen);
+      CatalogMode mode = CatalogMode::kFrozen, const std::string& sql_address = "127.0.0.1");
   ~ReadonlyPgServer();
 
   static Result<std::string> CatalogFingerprint(const std::string& snapshot);

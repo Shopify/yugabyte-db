@@ -10,7 +10,10 @@
 
 #include "yb/tools/local_runtime/pg_local_readonly.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -53,6 +56,7 @@
 #include "yb/util/env_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/memory/arena.h"
+#include "yb/util/net/net_util.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/subprocess.h"
@@ -196,6 +200,35 @@ class ReadonlyPgServerTest : public YBTest {
   std::string Snapshot() {
     return env_util::GetRootDir("share/initial_sys_catalog_snapshot") +
            "/share/initial_sys_catalog_snapshot";
+  }
+
+  // An address of this machine other than 127.0.0.1: a second loopback address where the system
+  // has one, as Linux always does, or else an external one.
+  static std::optional<std::string> OtherLocalAddress() {
+    std::vector<std::string> candidates{"127.0.0.2"};
+    std::vector<IpAddress> external;
+    if (GetLocalAddresses(&external, AddressFilter::EXTERNAL).ok()) {
+      for (const auto& address : external) {
+        if (address.is_v4()) candidates.push_back(address.to_string());
+      }
+    }
+    for (const auto& candidate : candidates) {
+      sockaddr_in address{};
+      address.sin_family = AF_INET;
+      const int fd = socket(AF_INET, SOCK_STREAM, 0);
+      const bool usable =
+          fd >= 0 && inet_pton(AF_INET, candidate.c_str(), &address.sin_addr) == 1 &&
+          bind(fd, pointer_cast<sockaddr*>(&address), sizeof(address)) == 0;
+      if (fd >= 0) close(fd);
+      if (usable) return candidate;
+    }
+    return std::nullopt;
+  }
+
+  static Result<pgwrapper::PGConn> ConnectTo(const std::string& host, uint16_t port) {
+    pgwrapper::PGConnSettings settings{
+        .host = host, .port = port, .dbname = "yugabyte", .user = "yugabyte", .connect_timeout = 3};
+    return pgwrapper::PGConnBuilder(settings).Connect();
   }
 
   Result<pgwrapper::PGConn> Connect(
@@ -966,6 +999,85 @@ TEST_F(ReadonlyPgServerTest, CommandAppliesCallerPgConf) {
   ASSERT_EQ(ASSERT_RESULT(show("autovacuum")), "off");
   ASSERT_STR_CONTAINS(ASSERT_RESULT(show("shared_preload_libraries")), "auto_explain");
   ASSERT_EQ(ASSERT_RESULT(show("auto_explain.log_min_duration")), "250ms");
+}
+
+// The SQL server listens on 127.0.0.1 unless it is given another address; 0.0.0.0 is every address.
+TEST_F(ReadonlyPgServerTest, ListensOnRequestedAddress) {
+  const auto other = OtherLocalAddress();
+  if (!other) {
+    LOG(WARNING) << "This machine has no second local address; nothing to check";
+    return;
+  }
+  for (const std::string address : {"127.0.0.1", "0.0.0.0"}) {
+    auto server = ASSERT_RESULT(
+        ReadonlyPgServer::Start(
+            GetTestPath("listen-" + address), Snapshot(), AllocateFreePort(),
+            CatalogMode::kSerializedTransactions, address));
+    ASSERT_OK(Connect(*server));
+    auto connection = ConnectTo(*other, server->SqlPort());
+    if (address == "127.0.0.1") {
+      ASSERT_NOK(connection);
+      continue;
+    }
+    ASSERT_OK(connection);
+    ASSERT_EQ(
+        ASSERT_RESULT(connection->FetchRow<std::string>("SELECT host(inet_server_addr())")),
+        *other);
+  }
+  ASSERT_NOK(
+      ReadonlyPgServer::Start(
+          GetTestPath("listen-invalid"), Snapshot(), AllocateFreePort(),
+          CatalogMode::kSerializedTransactions, "::1"));
+}
+
+// The command's --sql_address reaches PostgreSQL, and its readiness record names the host through
+// which this machine connects.
+TEST_F(ReadonlyPgServerTest, CommandListensOnRequestedAddress) {
+  const auto other = OtherLocalAddress();
+  if (!other) {
+    LOG(WARNING) << "This machine has no second local address; nothing to check";
+    return;
+  }
+  const auto binary = env_util::GetRootDir("bin") + "/bin/yb-local-readonly";
+  for (const auto& [address, host] :
+       {std::pair<std::string, std::string>{*other, *other}, {"0.0.0.0", "127.0.0.1"}}) {
+    const auto port = AllocateFreePort();
+    Subprocess process(
+        binary, {binary, "--data_dir=" + GetTestPath("command-address-" + address),
+                 "--sql_port=" + std::to_string(port), "--experimental_catalog_writes=true",
+                 "--sql_address=" + address});
+    process.PipeParentStdout();
+    ASSERT_OK(process.Start());
+    auto stop = ScopeExit([&process] {
+      WARN_NOT_OK(process.KillNoCheckIfRunning(SIGTERM), "Stopping local command");
+      WARN_NOT_OK(process.Wait(), "Reaping local command");
+    });
+    const int fd = process.from_child_stdout_fd();
+    ASSERT_EQ(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK), 0);
+    std::string output;
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          char buffer[4096];
+          const auto count = read(fd, buffer, sizeof(buffer));
+          if (count < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+          SCHECK_GT(count, 0, IOError, "Command exited without readiness");
+          output.append(buffer, count);
+          return output.find('\n') != std::string::npos;
+        },
+        60s, "waiting for local command readiness"));
+    rapidjson::Document ready;
+    ready.Parse(output.c_str());
+    ASSERT_FALSE(ready.HasParseError()) << output;
+    ASSERT_TRUE(ready.HasMember("host") && ready["host"].IsString()) << output;
+    ASSERT_EQ(std::string(ready["host"].GetString()), host);
+    ASSERT_OK(ConnectTo(*other, port));
+    // Bound to one address, it leaves the others alone.
+    if (address == *other) {
+      ASSERT_NOK(ConnectTo("127.0.0.1", port));
+    } else {
+      ASSERT_OK(ConnectTo("127.0.0.1", port));
+    }
+  }
 }
 
 // The command logs at WARNING and above unless --minloglevel asks for INFO; backends follow it.

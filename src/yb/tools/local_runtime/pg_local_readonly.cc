@@ -2896,11 +2896,14 @@ class ReadonlyPgServer::Impl : public pgwrapper::PgWrapperContext {
 
   Status Start(
       const std::string& directory, const std::string& snapshot, uint16_t sql_port,
-      CatalogMode mode) {
+      CatalogMode mode, const std::string& sql_address) {
     SCHECK(
         process_guard_.owns_lock(), IllegalState,
         "Only one local runtime per process is supported");
     SCHECK(sql_port != 0, InvalidArgument, "SQL port must be explicit");
+    SCHECK(
+        !sql_address.empty() && sql_address.find_first_of(":, \t") == std::string::npos,
+        InvalidArgument, "SQL address must be one IPv4 address or host name: " + sql_address);
     const auto marker = mode == CatalogMode::kFrozen ? kOwnerMarker : "yb-local-catalog-txn-v10\n";
     const auto identity = std::string(marker) + VersionInfo::GetShortVersionString() + "\n" +
                           VERIFY_RESULT(SnapshotFingerprint(snapshot)) + "\n";
@@ -3001,7 +3004,7 @@ class ReadonlyPgServer::Impl : public pgwrapper::PgWrapperContext {
     }
     auto conf = VERIFY_RESULT(
         pgwrapper::PgProcessConf::CreateValidateAndRunInitDb(
-            Format("127.0.0.1:$0", sql_port), directory + "/pg_data"));
+            Format("$0:$1", sql_address, sql_port), directory + "/pg_data"));
     // As in the tablet server, pushed-down expressions run in this process: they need the UTF-8
     // database encoding, not PostgreSQL's SQL_ASCII default, and initdb's locale (C collation)
     // for case mapping and character classes.
@@ -3067,9 +3070,9 @@ Result<std::string> ReadonlyPgServer::CatalogFingerprint(const std::string& snap
 
 Result<std::unique_ptr<ReadonlyPgServer>> ReadonlyPgServer::Start(
     const std::string& directory, const std::string& catalog_snapshot, uint16_t sql_port,
-    CatalogMode mode) {
+    CatalogMode mode, const std::string& sql_address) {
   auto impl = std::make_unique<Impl>();
-  RETURN_NOT_OK(impl->Start(directory, catalog_snapshot, sql_port, mode));
+  RETURN_NOT_OK(impl->Start(directory, catalog_snapshot, sql_port, mode, sql_address));
   return std::unique_ptr<ReadonlyPgServer>(new ReadonlyPgServer(std::move(impl)));
 }
 

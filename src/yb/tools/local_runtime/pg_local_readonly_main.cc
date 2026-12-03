@@ -37,6 +37,10 @@
 
 DEFINE_NON_RUNTIME_string(data_dir, "", "Directory for local readonly runtime data.");
 DEFINE_NON_RUNTIME_int32(sql_port, 15433, "SQL port for the local readonly PostgreSQL server.");
+DEFINE_NON_RUNTIME_string(sql_address, "127.0.0.1",
+    "IPv4 address or host name the SQL server listens on; 0.0.0.0 is every address. PostgreSQL "
+    "trusts every connection unless --ysql_hba_conf_csv says otherwise, so anything but a "
+    "loopback address must be reachable by trusted clients only.");
 DEFINE_NON_RUNTIME_bool(experimental_catalog_writes, false, "Serialized SQL transactions.");
 
 namespace {
@@ -90,16 +94,19 @@ int main(int argc, char** argv) {
   auto started = yb::local_runtime::ReadonlyPgServer::Start(
       FLAGS_data_dir, snapshot, static_cast<uint16_t>(FLAGS_sql_port),
       FLAGS_experimental_catalog_writes ? yb::local_runtime::CatalogMode::kSerializedTransactions
-                                        : yb::local_runtime::CatalogMode::kFrozen);
+                                        : yb::local_runtime::CatalogMode::kFrozen,
+      FLAGS_sql_address);
   if (!started.ok()) {
     LOG(ERROR) << started.status();
     return EXIT_FAILURE;
   }
   auto server = std::move(*started);
+  // Where this machine reaches the server: the wildcard address is not one to connect to.
+  const std::string host = FLAGS_sql_address == "0.0.0.0" ? "127.0.0.1" : FLAGS_sql_address;
   int32_t readiness_backend = 0;
   {
     yb::pgwrapper::PGConnSettings settings{
-        .host = "127.0.0.1",
+        .host = host,
         .port = server->SqlPort(),
         .dbname = "yugabyte",
         .user = "yugabyte",
@@ -153,7 +160,7 @@ int main(int argc, char** argv) {
   writer.String("state");
   writer.String("ready");
   writer.String("host");
-  writer.String("127.0.0.1");
+  writer.String(host);
   writer.String("sql_port");
   writer.Int(server->SqlPort());
   writer.String("rpc_address");

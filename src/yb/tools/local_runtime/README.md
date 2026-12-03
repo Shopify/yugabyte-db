@@ -31,6 +31,13 @@ after SQL verification; process logs go to stderr, at WARNING and above unless
 (currently 1), `state` (`ready`), `host`, `sql_port`, `rpc_address`, `mode` (`readonly`
 or `experimental-serialized-sql`), `pid` (the CLI process to signal for shutdown), and
 `data_directory` (the PostgreSQL data directory, matching `SHOW data_directory`).
+
+The SQL server listens on 127.0.0.1. `--sql_address` names another IPv4 address or host name,
+and 0.0.0.0 is every address; `host` in the record is then where this machine reaches it. Its
+port accepts connections as soon as PostgreSQL starts, before the record is written, and closes
+when PostgreSQL stops, before the process has exited. PostgreSQL trusts every connection unless
+`--ysql_hba_conf_csv` says otherwise, so only trusted clients may reach that address.
+
 In another terminal:
 
 ```sh
