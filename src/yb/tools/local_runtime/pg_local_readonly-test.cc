@@ -2549,6 +2549,41 @@ TEST_F(ReadonlyPgServerTest, SharedMemoryExchange) {
   ASSERT_EQ(ASSERT_RESULT(c.FetchRow<int64_t>("SELECT extra FROM wide_rows WHERE k=1")), 29);
 }
 
+// A backend is woken by the response and sends its next request at once. The exchange is free
+// by then, so that request goes through it too rather than over TCP.
+TEST_F(ReadonlyPgServerTest, SharedMemoryRequestsStayOnExchange) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_shared_memory) = true;
+  auto server = ASSERT_RESULT(
+      ReadonlyPgServer::Start(
+          GetTestPath("shared-memory-next"), Snapshot(), AllocateFreePort(),
+          CatalogMode::kSerializedTransactions));
+  auto c = ASSERT_RESULT(Connect(*server));
+  ASSERT_OK(c.Execute("CREATE TABLE next_rows(k bigint PRIMARY KEY,v bigint NOT NULL)"));
+  ASSERT_OK(c.Execute("INSERT INTO next_rows SELECT g, g FROM generate_series(1, 20) g"));
+  // Holds the runtime right after it posts each response, while the backend sends the next
+  // request.
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("LocalRuntime::SharedResponsePosted", [](void*) {
+    std::this_thread::sleep_for(2ms);
+  });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([&] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  const auto before = server->SharedMemory();
+  ASSERT_OK(c.Execute("BEGIN"));
+  for (int i = 1; i <= 20; ++i) {
+    ASSERT_EQ(
+        ASSERT_RESULT(c.FetchRow<int64_t>(Format("SELECT v FROM next_rows WHERE k=$0", i))), i);
+    ASSERT_OK(c.ExecuteFormat("UPDATE next_rows SET v=v+100 WHERE k=$0", i));
+  }
+  ASSERT_OK(c.Execute("ROLLBACK"));
+  const auto after = server->SharedMemory();
+  ASSERT_GE(after.requests - before.requests, 40);
+  ASSERT_EQ(after.fallback_requests, before.fallback_requests);
+}
+
 TEST_F(ReadonlyPgServerTest, SchemaLifecycle) {
   const auto path = GetTestPath("schema-lifecycle");
   auto server = ASSERT_RESULT(

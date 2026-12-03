@@ -986,12 +986,14 @@ struct SharedMemoryCounters {
   std::atomic<uint64_t> requests{0};
   std::atomic<uint64_t> segment_responses{0};
   std::atomic<uint64_t> saved_responses{0};
+  std::atomic<uint64_t> fallback_requests{0};
 
   SharedMemoryUse Snapshot() const {
     return {
         .requests = requests.load(std::memory_order_relaxed),
         .segment_responses = segment_responses.load(std::memory_order_relaxed),
         .saved_responses = saved_responses.load(std::memory_order_relaxed),
+        .fallback_requests = fallback_requests.load(std::memory_order_relaxed),
     };
   }
 };
@@ -1123,9 +1125,13 @@ class SharedCall : public Responder {
     const auto* end = input + size;
     deadline_ = CoarseMonoClock::Now() + std::chrono::milliseconds(LittleEndian::Load64(input));
     input += sizeof(uint64_t);
-    AshMetadataPB ash;
-    RETURN_NOT_OK(
-        rpc::ParseMetadataFromSharedMemory(&input, end - input, rpc::AnyMessagePtr(&ash)));
+    // Nothing here reads the ASH metadata, so it is stepped over rather than parsed.
+    uint32_t metadata_size = 0;
+    input = const_cast<uint8_t*>(GetVarint32Ptr(input, end, &metadata_size));
+    SCHECK(
+        input && metadata_size <= static_cast<size_t>(end - input), Corruption,
+        "Unable to parse metadata size");
+    input += metadata_size;
     uint32_t trace_size = 0;
     input = const_cast<uint8_t*>(GetVarint32Ptr(input, end, &trace_size));
     SCHECK(
@@ -1174,8 +1180,12 @@ class SharedCall : public Responder {
     } else {
       sidecars_.CopyTo(out);
     }
-    exchange.Respond(size_word);
+    // Busy is cleared before the response is posted, as in the tablet server: a backend woken by
+    // the post that still found the exchange busy would send its next request over TCP. Nothing
+    // touches the exchange after this.
     exchange.ResetBusy();
+    exchange.Respond(size_word);
+    TEST_SYNC_POINT("LocalRuntime::SharedResponsePosted");
   }
 
  private:
@@ -1447,8 +1457,8 @@ class ReadonlyService : public UnsupportedPgClientService,
     }
     // PgGate sends no other types; an empty answer fails the backend's request.
     LOG(DFATAL) << "Unexpected shared memory request type " << type << " for session " << id;
-    transport.exchange().Respond(0);
     transport.exchange().ResetBusy();
+    transport.exchange().Respond(0);
   }
 
   Status CheckSession(uint64_t id) {
@@ -1880,10 +1890,20 @@ class ReadonlyService : public UnsupportedPgClientService,
     }
   }
 
+  // Counts a Perform or object lock request that came over TCP although its backend has an
+  // exchange: PgGate found the exchange busy, or the request too large for it.
+  void NoteFallback(uint64_t id) {
+    const auto it = sessions_.find(id);
+    if (it != sessions_.end() && it->second->transport) {
+      shared_use_.fallback_requests.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
   void Perform(
       const tserver::PgPerformRequestMsg* req, tserver::PgPerformResponseMsg* resp,
       rpc::RpcContext context) override {
     std::lock_guard lock(mutex_);
+    NoteFallback(req->session_id());
     DoPerform(req, resp, std::make_unique<RpcResponder>(std::move(context)));
   }
 
@@ -2556,6 +2576,7 @@ class ReadonlyService : public UnsupportedPgClientService,
       const tserver::LWPgAcquireObjectLockRequestPB* req,
       tserver::LWPgAcquireObjectLockResponsePB* resp, rpc::RpcContext context) override {
     std::lock_guard lock(mutex_);
+    NoteFallback(req->session_id());
     Respond(ObjectLockStatus(*req), resp, context);
   }
 
@@ -2876,7 +2897,8 @@ class ReadonlyPgServer::Impl : public pgwrapper::PgWrapperContext {
       const auto use = service_->shared_memory_use();
       LOG(INFO) << "Local shared memory requests: " << use.requests
                 << ", segment responses: " << use.segment_responses
-                << ", fetched responses: " << use.saved_responses;
+                << ", fetched responses: " << use.saved_responses
+                << ", requests that fell back to TCP: " << use.fallback_requests;
     }
     if (postgres_ && postgres_->ProcessId()) {
       postgres_->Shutdown();

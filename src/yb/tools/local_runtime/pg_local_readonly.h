@@ -21,11 +21,13 @@ namespace yb::local_runtime {
 enum class CatalogMode { kFrozen, kSerializedTransactions };
 
 // Requests PostgreSQL backends sent through shared memory, and how many responses outgrew the
-// exchange: into a pooled segment, or kept for FetchData.
+// exchange: into a pooled segment, or kept for FetchData. fallback_requests are the Perform and
+// object lock requests a backend with an exchange sent over TCP instead.
 struct SharedMemoryUse {
   uint64_t requests = 0;
   uint64_t segment_responses = 0;
   uint64_t saved_responses = 0;
+  uint64_t fallback_requests = 0;
 };
 
 // Owns real YSQL over native catalogs and DocDB. Frozen by default; SQL transactions serialize.
