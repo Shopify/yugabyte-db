@@ -132,6 +132,18 @@ DEFINE_RUNTIME_bool(raft_monotonic_last_received_current_leader, true,
     "watermark frozen at its first value can leave a lagging follower permanently uncatchable.");
 TAG_FLAG(raft_monotonic_last_received_current_leader, advanced);
 
+DEFINE_RUNTIME_int32(raft_max_consecutive_lmp_mismatch_snoozes, 2,
+    "Maximum consecutive PRECEDING_ENTRY_DIDNT_MATCH UpdateConsensus responses from the current "
+    "leader without committed-index progress that snooze the follower's failure detector. "
+    "Set to 0 to snooze only when the leader's committed index advances or writes are stopped on "
+    "this replica; set to a negative value to disable LMP-mismatch snoozing. "
+    "Note: for slow-transfer RPC timeouts this snooze only prevents pre-elections when the 0-op "
+    "backoff probe arrives before the election deadline (requiring an election timeout greater "
+    "than consensus_rpc_timeout_ms + raft_heartbeat_interval_ms; under the default 6 * 500 ms "
+    "ratio equal to consensus_rpc_timeout_ms, it applies to fast-failing updates such as write "
+    "stop while slow transfers rely on keeping entries below the RPC timeout).");
+TAG_FLAG(raft_max_consecutive_lmp_mismatch_snoozes, advanced);
+
 DEFINE_test_flag(bool, follower_reject_update_consensus_requests, false,
                  "Whether a follower will return an error for all UpdateConsensus() requests.");
 
@@ -1199,6 +1211,7 @@ Status RaftConsensus::BecomeLeaderUnlocked() {
 
   // Disable FD while we are leader.
   DisableFailureDetector();
+  ResetLmpSnoozeTrackingUnlocked();
 
   // Don't vote for anyone if we're a leader.
   withhold_votes_until_.store(MonoTime::Max(), std::memory_order_release);
@@ -1272,6 +1285,7 @@ Status RaftConsensus::BecomeReplicaUnlocked(
   state_->context()->BecomeReplica();
 
   // FD should be running while we are a follower.
+  ResetLmpSnoozeTrackingUnlocked();
   EnableFailureDetector(initial_fd_wait);
 
   // Now that we're a replica, we can allow voting for other nodes.
@@ -2267,6 +2281,9 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   RETURN_NOT_OK(CheckLeaderRequestUnlocked(request_ptr, response, &deduped_req));
 
   if (response->status().has_error()) {
+    if (response->status().error().code() == ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH) {
+      MaybeSnoozeOnLmpMismatchUnlocked(request);
+    }
     LOG_WITH_PREFIX(INFO)
         << "Returning from UpdateConsensus because of error: " << AsString(response->status());
     // We had an error, like an invalid term, we still fill the response.
@@ -2279,6 +2296,7 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // Snooze the failure detector as soon as we decide to accept the message.
   // We are guaranteed to be acting as a FOLLOWER at this point by the above
   // sanity check.
+  ResetLmpSnoozeTrackingUnlocked();
   SnoozeFailureDetector(DO_NOT_LOG);
 
   auto now = MonoTime::Now();
@@ -4081,8 +4099,60 @@ Status RaftConsensus::HandleTermAdvanceUnlocked(ConsensusTerm new_term, FlushCon
 
   LOG_WITH_PREFIX(INFO) << "Advancing to term " << new_term;
   RETURN_NOT_OK(state_->SetCurrentTermUnlocked(new_term, flush));
+  ResetLmpSnoozeTrackingUnlocked();
   term_metric_->set_value(new_term);
   return Status::OK();
+}
+
+void RaftConsensus::ResetLmpSnoozeTrackingUnlocked() {
+  DCHECK(state_->IsLocked());
+  consecutive_lmp_snoozes_ = 0;
+  last_lmp_snooze_committed_index_ = 0;
+}
+
+void RaftConsensus::MaybeSnoozeOnLmpMismatchUnlocked(const LWConsensusRequestPB& request) {
+  DCHECK(state_->IsLocked());
+  if (state_->GetActiveRoleUnlocked() == PeerRole::LEADER) {
+    return;
+  }
+
+  const int32_t max_snoozes = FLAGS_raft_max_consecutive_lmp_mismatch_snoozes;
+  if (max_snoozes < 0) {
+    return;
+  }
+
+  // HandleLeaderRequestTermUnlocked already verified caller_term == current_term. Do not update
+  // withhold_votes_until_, old_leader_lease, leader_uuid_, or follower_last_update_time_ms_metric_
+  // here: the leader ignores leases on LMP mismatch, and withholding votes on an unaccepted probe
+  // would block failover if the leader lost quorum.
+  const int64_t req_committed_index =
+      request.has_committed_op_id() ? request.committed_op_id().index() : 0;
+  const int64_t committed_watermark =
+      std::max(state_->GetCommittedOpIdUnlocked().index, last_lmp_snooze_committed_index_);
+  if (req_committed_index > committed_watermark) {
+    // Leader committed new entries on a quorum, proving it is active.
+    last_lmp_snooze_committed_index_ = req_committed_index;
+    consecutive_lmp_snoozes_ = 0;
+    SnoozeFailureDetector(DO_NOT_LOG);
+    return;
+  }
+
+  if (state_->context() && state_->context()->AreWritesStopped()) {
+    SnoozeFailureDetector(DO_NOT_LOG);
+    return;
+  }
+
+  if (consecutive_lmp_snoozes_ < static_cast<uint32_t>(max_snoozes)) {
+    ++consecutive_lmp_snoozes_;
+    SnoozeFailureDetector(DO_NOT_LOG);
+    return;
+  }
+
+  YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 5)
+      << "Not snoozing failure detector on PRECEDING_ENTRY_DIDNT_MATCH after "
+      << consecutive_lmp_snoozes_ << " consecutive mismatches without committed progress "
+      << "(request committed index: " << req_committed_index
+      << ", local committed index: " << state_->GetCommittedOpIdUnlocked().index << ")";
 }
 
 Result<XClusterReadOpsResult> RaftConsensus::ReadReplicatedMessagesForXCluster(

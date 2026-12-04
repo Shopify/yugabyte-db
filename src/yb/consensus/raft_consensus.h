@@ -762,6 +762,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   void ClearPendingConfigUnlocked();
 
+  void MaybeSnoozeOnLmpMismatchUnlocked(const LWConsensusRequestPB& request);
+  void ResetLmpSnoozeTrackingUnlocked();
+
   // Threadpool token for constructing requests to peers, handling RPC callbacks,
   // etc.
   std::unique_ptr<ThreadPoolToken> raft_pool_concurrent_token_;
@@ -780,6 +783,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   Random rng_;
 
   std::shared_ptr<rpc::PeriodicTimer> failure_detector_;
+
+  // Protects against a leaseless leader whose non-empty UpdateConsensus RPCs fail repeatedly while
+  // 0-op backoff probes still reach this follower. Protected by the ReplicaState update lock.
+  uint32_t consecutive_lmp_snoozes_ = 0;
+  int64_t last_lmp_snooze_committed_index_ = 0;
 
   // If any RequestVote() RPC arrives before this hybrid time,
   // the request will be ignored. This prevents abandoned or partitioned
