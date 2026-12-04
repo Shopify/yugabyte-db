@@ -72,6 +72,8 @@ class PgLocalStorage {
   // Also one of the DB's listeners, so it outlives db_.
   std::shared_ptr<ObsoleteFiles> obsolete_files_;
   std::unique_ptr<rocksdb::DB> db_;
+  // Present in the store while it runs without a write-ahead log.
+  std::string unlogged_marker_;
   std::unordered_map<std::string, std::unique_ptr<rocksdb::ColumnFamilyHandle>> families_;
   HybridTime clock_ = HybridTime::kInitial;
   HybridTime committed_ = HybridTime::kInitial;

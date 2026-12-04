@@ -237,10 +237,13 @@ flushed so it can be deleted. RocksDB searches for obsolete files as each flush 
 finishes, walking every family under the DB mutex, which for thousands of forced flushes cost more
 than the flushes. File deletions therefore stay disabled, which skips that search, and are enabled
 for one search --local_runtime_obsolete_file_purge_ms after a job; the WAL can pass its cap by
-what is written meanwhile. All families use universal compaction without a filter, which merges
-files and keeps every version, and SSTs carry no bloom filter: forced flushes write a small file
-per family, which a fixed 64 KiB filter block would dwarf. Synced writes are commits, catalog
-changes, sequence state and table creation; aborts and savepoint rollbacks are not synced.
+what is written meanwhile. --local_runtime_wal=false keeps no WAL: nothing is logged or synced, a
+clean stop flushes the memtables, and a store whose process was killed is refused afterwards. It
+is for data that is discarded with the process. All families use universal compaction without a
+filter, which merges files and keeps every version, and SSTs carry no bloom filter: forced
+flushes write a small file per family, which a fixed 64 KiB filter block would dwarf. Synced
+writes are commits, catalog changes, sequence state and table creation; aborts and savepoint
+rollbacks are not synced.
 
 Each backend owns its request-sequence watermark, queued calls, deadline timer, and error state.
 Sequencing has no lifetime request-count cap. Out-of-order arrivals park without blocking

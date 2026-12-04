@@ -37,6 +37,11 @@ DEFINE_NON_RUNTIME_uint64(local_runtime_churn_write_buffer_bytes, 8ULL * 1024 * 
 DEFINE_NON_RUNTIME_uint64(local_runtime_max_wal_bytes, 256ULL * 1024 * 1024,
     "WAL size past which families holding data in the oldest log are flushed so it can be "
     "deleted. 0 never forces a flush and leaves table and catalog rows uncompacted.");
+DEFINE_NON_RUNTIME_bool(local_runtime_wal, true,
+    "Keep a write-ahead log. Without one, a write or commit reaches only the memtables, and "
+    "disk when they flush or the runtime stops cleanly: nothing is logged or synced, and no "
+    "flush is forced to bound a log. A data directory whose runtime was killed is refused "
+    "afterwards. For data that is discarded with the process, as in a test run.");
 DEFINE_NON_RUNTIME_uint64(local_runtime_obsolete_file_purge_ms, 250,
     "How long after a flush or compaction its obsolete files are looked for and deleted. One "
     "search then covers every job that finished in that time, and the WAL can pass "
@@ -171,6 +176,12 @@ PgLocalStorage::~PgLocalStorage() {
   }
   LOG(INFO) << "Local storage memtable bytes: " << AsString(bytes) << ", writes: " << writes_
             << ", synced: " << synced_writes_ << ", family changes: " << family_changes_;
+  // Closing flushes the memtables of a store that kept no log.
+  families_.clear();
+  db_.reset();
+  if (!unlogged_marker_.empty()) {
+    WARN_NOT_OK(Env::Default()->DeleteFile(unlogged_marker_), "Removing unlogged marker");
+  }
 }
 
 std::string PgLocalStorage::MetadataKey(const std::string& name) {
@@ -194,6 +205,13 @@ Status PgLocalStorage::Initialize(const std::string& directory, const std::strin
   SCHECK(
       !std::filesystem::is_symlink(directory, error), InvalidArgument,
       "Local storage path is a symlink");
+  // Without a log, a store that was killed lost whatever its memtables held, and with that the
+  // agreement between its families. The marker is in the store while it is open.
+  const auto marker = directory + "/UNLOGGED";
+  SCHECK(
+      !Env::Default()->FileExists(marker), IllegalState,
+      "Local storage kept no write-ahead log and was not stopped cleanly: discard its data "
+      "directory");
   tablet::TabletOptions tablet_options;
   tablet_options.block_cache = rocksdb::NewLRUCache(16 * 1024 * 1024);
   docdb::InitRocksDBOptions(
@@ -214,7 +232,7 @@ Status PgLocalStorage::Initialize(const std::string& directory, const std::strin
   const auto max_wal_bytes = FLAGS_local_runtime_max_wal_bytes;
   churn_options_ = regular_options_;
   for (auto* options : {&regular_options_, &intents_options_, &churn_options_}) {
-    options->disable_wal = false;
+    options->disable_wal = !FLAGS_local_runtime_wal;
     // Rolling writes a snapshot of every family, thousands here, so a small limit would roll on
     // nearly every flush once the snapshot itself exceeds it.
     options->max_manifest_file_size = 128ULL * 1024 * 1024;
@@ -256,6 +274,11 @@ Status PgLocalStorage::Initialize(const std::string& directory, const std::strin
   rocksdb::DB* db;
   RETURN_NOT_OK(rocksdb::DB::Open(regular_options_, directory, descriptors, &handles, &db));
   db_.reset(db);
+  if (!FLAGS_local_runtime_wal) {
+    RETURN_NOT_OK(WriteStringToFileSync(Env::Default(), "", marker));
+    RETURN_NOT_OK(Env::Default()->SyncDir(directory));
+    unlogged_marker_ = marker;
+  }
   if (obsolete_files_) RETURN_NOT_OK(obsolete_files_->Start(db));
   for (auto* handle : handles)
     families_.emplace(handle->GetName(), std::unique_ptr<rocksdb::ColumnFamilyHandle>(handle));

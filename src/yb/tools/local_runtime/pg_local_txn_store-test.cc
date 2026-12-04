@@ -41,6 +41,7 @@ DECLARE_uint64(local_runtime_churn_write_buffer_bytes);
 DECLARE_uint64(local_runtime_intents_memtable_budget_bytes);
 DECLARE_uint64(local_runtime_max_wal_bytes);
 DECLARE_uint64(local_runtime_obsolete_file_purge_ms);
+DECLARE_bool(local_runtime_wal);
 
 namespace yb::local_runtime {
 namespace {
@@ -705,6 +706,60 @@ TEST_F(PgLocalTxnStoreTest, ActiveTransactionBound) {
 }
 
 class PgLocalTxnStoreCrashTest : public YBTest {};
+
+// Without a write-ahead log nothing is logged, a clean stop still keeps the data, and a store
+// whose process was killed is refused.
+TEST_F(PgLocalTxnStoreCrashTest, WithoutWriteAheadLog) {
+  const auto schema = ASSERT_RESULT(TestSchema());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_wal) = false;
+  const auto fill = [&schema](PgLocalTxnStore* store) -> Status {
+    RETURN_NOT_OK(store->CreateTable("a", schema, 4));
+    for (int64_t i = 1; i <= 300; ++i) {
+      const auto txn = VERIFY_RESULT(store->Begin());
+      RETURN_NOT_OK(Put(store, txn, schema, "a", i, i));
+      RETURN_NOT_OK(store->Commit(txn));
+    }
+    return Status::OK();
+  };
+  if (const char* path = std::getenv("YB_LOCAL_UNLOGGED_PATH")) {
+    auto store = ASSERT_RESULT(PgLocalTxnStore::Open(path));
+    ASSERT_OK(fill(store.get()));
+    std::raise(SIGKILL);
+    FAIL() << "Expected SIGKILL";
+    return;
+  }
+  const auto path = GetTestPath("stopped");
+  auto store = ASSERT_RESULT(PgLocalTxnStore::Open(path));
+  ASSERT_OK(fill(store.get()));
+  uintmax_t log_bytes = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(path)) {
+    if (entry.path().extension() == ".log") log_bytes += entry.file_size();
+  }
+  ASSERT_EQ(log_bytes, 0);
+  store.reset();
+  // The rows are in files now, whether or not the next run keeps a log.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_wal) = true;
+  store = ASSERT_RESULT(PgLocalTxnStore::Open(path));
+  const auto reader = ASSERT_RESULT(store->Begin());
+  ASSERT_EQ(ASSERT_RESULT(ReadAll(store.get(), reader, schema, "a")).size(), 300);
+  store.reset();
+
+  std::string executable;
+  ASSERT_OK(Env::Default()->GetExecutablePath(&executable));
+  const auto killed = GetTestPath("killed");
+  Subprocess child(
+      executable, {executable, "--gtest_filter=PgLocalTxnStoreCrashTest.WithoutWriteAheadLog"});
+  child.SetEnv("YB_LOCAL_UNLOGGED_PATH", killed);
+  child.SetEnv("TEST_TMPDIR", GetTestPath("child"));
+  ASSERT_OK(child.Start());
+  int code;
+  ASSERT_OK(child.Wait(&code));
+  ASSERT_TRUE(WIFSIGNALED(code));
+  ASSERT_EQ(WTERMSIG(code), SIGKILL);
+  const auto refused = ResultToStatus(PgLocalTxnStore::Open(killed));
+  ASSERT_TRUE(refused.IsIllegalState()) << refused;
+  ASSERT_STR_CONTAINS(refused.ToString(), "not stopped cleanly");
+}
 
 TEST_F(PgLocalTxnStoreCrashTest, SyncedCommitRecovery) {
   const auto schema = ASSERT_RESULT(TestSchema());
