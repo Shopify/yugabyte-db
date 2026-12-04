@@ -674,6 +674,15 @@ Status CatalogManager::RepackSnapshotsForBackup(
     snapshot.set_format_version(format_version);
 
     SysSnapshotEntryPB& sys_entry = *snapshot.mutable_entry();
+    if (sys_entry.state() == SysSnapshotEntryPB::DELETING ||
+        sys_entry.state() == SysSnapshotEntryPB::DELETED ||
+        sys_entry.state() == SysSnapshotEntryPB::FAILED ||
+        sys_entry.state() == SysSnapshotEntryPB::CANCELLED) {
+      return STATUS_FORMAT(
+          IllegalState, "Cannot prepare snapshot $0 for backup in state $1",
+          TryFullyDecodeTxnSnapshotId(snapshot.id()),
+          SysSnapshotEntryPB::State_Name(sys_entry.state()));
+    }
     auto snapshot_hybrid_time = ReadHybridTime::FromUint64(sys_entry.snapshot_hybrid_time());
     snapshot.mutable_backup_entries()->Reserve(sys_entry.entries_size());
 

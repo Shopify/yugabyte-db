@@ -54,9 +54,10 @@
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 DECLARE_bool(check_bootstrap_required);
-DECLARE_uint64(snapshot_coordinator_cleanup_delay_ms);
 DECLARE_bool(TEST_create_table_with_empty_namespace_name);
+DECLARE_bool(TEST_pause_issuing_tserver_snapshot_requests);
 DECLARE_bool(TEST_simulate_long_restore);
+DECLARE_uint64(snapshot_coordinator_cleanup_delay_ms);
 
 namespace yb {
 namespace tools {
@@ -412,6 +413,64 @@ TEST_F(AdminCliTest, TestExportImportSnapshot) {
   ASSERT_EQ(1, ASSERT_RESULT(NumTables(table_name)));
 
   LOG(INFO) << "Test finished: " << CURRENT_TEST_CASE_AND_TEST_NAME_STR();
+}
+
+// Exporting a snapshot that is DELETING or DELETED must fail rather than writing a partial file.
+TEST_F(AdminCliTest, TestExportSnapshotFailsDuringAndAfterDelete) {
+  CreateTable(Transactional::kFalse);
+  const string& table_name = table_.name().table_name();
+  const string& keyspace = table_.name().namespace_name();
+
+  ASSERT_OK(RunAdminToolCommand("create_snapshot", keyspace, table_name));
+  const auto snapshot_id = ASSERT_RESULT(GetCompletedSnapshot());
+  const auto decoded_id = ASSERT_RESULT(TxnSnapshotIdFromString(snapshot_id));
+
+  // Keep the snapshot row around after deletion completes and hold DELETE_ON_TABLET RPCs first.
+  const auto saved_cleanup_delay_ms = FLAGS_snapshot_coordinator_cleanup_delay_ms;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_snapshot_coordinator_cleanup_delay_ms) = 60000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = true;
+  auto restore_flags = ScopeExit([saved_cleanup_delay_ms] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_snapshot_coordinator_cleanup_delay_ms) =
+        saved_cleanup_delay_ms;
+  });
+
+  ASSERT_OK(RunAdminToolCommand("delete_snapshot", snapshot_id));
+
+  auto check_state = [&](SysSnapshotEntryPB::State expected) -> Result<bool> {
+    ListSnapshotsRequestPB req;
+    req.set_snapshot_id(decoded_id.AsSlice().ToBuffer());
+    req.set_list_deleted_snapshots(true);
+    ListSnapshotsResponsePB resp;
+    RpcController rpc;
+    RETURN_NOT_OK(VERIFY_RESULT(BackupServiceProxy())->ListSnapshots(req, &resp, &rpc));
+    if (resp.has_error() || resp.snapshots_size() != 1) {
+      return false;
+    }
+    return resp.snapshots(0).entry().state() == expected;
+  };
+  ASSERT_OK(WaitFor(
+      [&]() { return check_state(SysSnapshotEntryPB::DELETING); },
+      30s, "Wait for snapshot to enter DELETING"));
+
+  string tmp_dir;
+  ASSERT_OK(Env::Default()->GetTestDirectory(&tmp_dir));
+
+  // Export during DELETING must fail without writing a metadata file.
+  const auto deleting_file = JoinPathSegments(tmp_dir, "export_during_delete.dat");
+  ASSERT_NOK(RunAdminToolCommand("export_snapshot", snapshot_id, deleting_file));
+  ASSERT_FALSE(Env::Default()->FileExists(deleting_file));
+
+  // Resume tablet deletion and wait for DELETED (still present in sys.catalog before cleanup).
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
+  ASSERT_OK(WaitFor(
+      [&]() { return check_state(SysSnapshotEntryPB::DELETED); },
+      30s, "Wait for snapshot to reach DELETED"));
+
+  // Export after DELETED (while the snapshot row is still retained before cleanup) must also fail.
+  const auto deleted_file = JoinPathSegments(tmp_dir, "export_after_delete.dat");
+  ASSERT_NOK(RunAdminToolCommand("export_snapshot", snapshot_id, deleted_file));
+  ASSERT_FALSE(Env::Default()->FileExists(deleted_file));
 }
 
 TEST_F(AdminCliTest, TestRestoreSnapshotBasic) {
