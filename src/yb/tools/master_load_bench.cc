@@ -95,6 +95,7 @@
 #include "yb/server/clock.h"
 #include "yb/server/server_base.service.h"
 
+#include "yb/tserver/remote_bootstrap.proxy.h"
 #include "yb/tserver/tserver_admin.service.h"
 #include "yb/tserver/tserver_service.proxy.h"
 #include "yb/tserver/tserver_service.service.h"
@@ -320,6 +321,9 @@ class HollowTServer {
     string leader_uuid;
     uint32_t schema_version = 0;
     int64_t term = 1;
+    // Last log entry received from a real leader or through remote bootstrap. Not set for a
+    // tablet that came another way.
+    std::optional<OpId> last_received;
   };
   using TabletInfoPtr = std::shared_ptr<TabletInfo>;
 
@@ -352,6 +356,14 @@ class HollowTServer {
       info->term = term;
     }
     MarkChanged(tablet_id);
+  }
+
+  void SetLastReceived(const string& tablet_id, const OpId& last_received) {
+    const auto info = FindTablet(tablet_id);
+    if (info) {
+      std::lock_guard l(info->mutex);
+      info->last_received = last_received;
+    }
   }
 
   void MarkChanged(const string& tablet_id) {
@@ -445,11 +457,13 @@ class HollowTServer {
     uint32_t schema_version;
     int64_t term;
     string leader_uuid;
+    std::optional<OpId> last_received = std::nullopt;
   };
 
   static RegistryEntry Read(const TabletInfo& info) {
     std::lock_guard l(info.mutex);
-    return RegistryEntry{info.config, info.schema_version, info.term, info.leader_uuid};
+    return RegistryEntry{
+        info.config, info.schema_version, info.term, info.leader_uuid, info.last_received};
   }
 
   std::optional<RegistryEntry> GetTablet(const string& tablet_id) {
@@ -1335,8 +1349,9 @@ class HollowTSService : public tserver::TabletServerServiceIf {
 class HollowConsensusService : public consensus::ConsensusServiceIf {
  public:
   HollowConsensusService(
-      const scoped_refptr<MetricEntity>& entity, HollowTServerRegistry* registry)
-      : consensus::ConsensusServiceIf(entity), registry_(registry) {}
+      const scoped_refptr<MetricEntity>& entity, HollowTServerRegistry* registry,
+      rpc::ProxyCache* proxy_cache)
+      : consensus::ConsensusServiceIf(entity), registry_(registry), proxy_cache_(proxy_cache) {}
 
   void UpdateConsensus(
       const consensus::LWConsensusRequestPB* req, consensus::LWConsensusResponsePB* resp,
@@ -1348,6 +1363,17 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
     }
     const auto tablet_id = req->tablet_id().ToBuffer();
     const auto known = ts->GetTablet(tablet_id);
+    if (!known) {
+      // As a real tserver: the leader answers this with StartRemoteBootstrap.
+      resp->dup_responder_uuid(ts->uuid());
+      auto* error = resp->mutable_error();
+      error->set_code(tserver::TabletServerErrorPB::TABLET_NOT_FOUND);
+      StatusToPB(
+          STATUS_FORMAT(NotFound, "Tablet $0 not on tserver $1", tablet_id, ts->uuid()),
+          error->mutable_status());
+      context.RespondSuccess();
+      return;
+    }
     const auto last_received = req->ops().empty()
         ? OpId::FromPB(req->preceding_id()) : OpId::FromPB(req->ops().rbegin()->id());
     const auto committed = OpId::FromPB(req->committed_op_id());
@@ -1367,6 +1393,28 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
       return;
     }
     resp->set_responder_term(req->caller_term());
+    if (req->ops().empty() && known->last_received &&
+        req->preceding_id().index() > known->last_received->index) {
+      // As a real tserver that is behind: the leader sends the entries after last_received.
+      const auto& kept = *known->last_received;
+      kept.ToPB(status->mutable_last_received());
+      kept.ToPB(status->mutable_last_received_current_leader());
+      const auto kept_committed = std::min(committed, kept);
+      status->set_last_committed_idx(kept_committed.index);
+      kept_committed.ToPB(status->mutable_last_applied());
+      auto* error = status->mutable_error();
+      error->set_code(consensus::ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH);
+      StatusToPB(
+          STATUS_FORMAT(
+              IllegalState, "Last received $0, preceding from leader $1", kept,
+              OpId::FromPB(req->preceding_id())),
+          error->mutable_status());
+      context.RespondSuccess();
+      return;
+    }
+    if (!req->ops().empty()) {
+      ts->SetLastReceived(tablet_id, last_received);
+    }
     // The request does not carry the config; the only source is a config change op, and the
     // leader sends at least the one that promotes this replica to voter.
     std::optional<consensus::RaftConfigPB> config;
@@ -1379,8 +1427,69 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
     if (config && IsMember(ts->uuid(), *config)) {
       ts->SetConsensus(
           tablet_id, *config, req->caller_uuid().ToBuffer(), req->caller_term(),
-          known ? known->schema_version : 0);
+          known->schema_version);
     }
+    context.RespondSuccess();
+  }
+
+  // Sent by a real leader after this replica answered TABLET_NOT_FOUND. There is no data to copy:
+  // the replica takes the committed consensus state from a session with the leader, the only
+  // tserver here that has a remote bootstrap service.
+  void StartRemoteBootstrap(
+      const consensus::StartRemoteBootstrapRequestPB* req,
+      consensus::StartRemoteBootstrapResponsePB* resp, rpc::RpcContext context) override {
+    auto* ts = registry_->Find(req->dest_uuid());
+    if (!ts) {
+      context.RespondFailure(STATUS_FORMAT(NotFound, "Unknown dest_uuid $0", req->dest_uuid()));
+      return;
+    }
+    const auto from_leader = req->is_served_by_tablet_leader();
+    const auto& leader_uuid =
+        from_leader ? req->bootstrap_source_peer_uuid() : req->tablet_leader_peer_uuid();
+    const auto& leader_addrs =
+        from_leader ? req->bootstrap_source_private_addr() : req->tablet_leader_private_addr();
+    if (leader_addrs.empty()) {
+      context.RespondFailure(STATUS_FORMAT(
+          InvalidArgument, "No leader address in $0", req->ShortDebugString()));
+      return;
+    }
+    tserver::RemoteBootstrapServiceProxy proxy(proxy_cache_, HostPortFromPB(leader_addrs[0]));
+
+    tserver::BeginRemoteBootstrapSessionRequestPB begin_req;
+    begin_req.set_requestor_uuid(ts->uuid());
+    begin_req.set_tablet_id(req->tablet_id());
+    tserver::BeginRemoteBootstrapSessionResponsePB begin_resp;
+    rpc::RpcController begin_controller;
+    begin_controller.set_timeout(60s);
+    auto status = proxy.BeginRemoteBootstrapSession(begin_req, &begin_resp, &begin_controller);
+    if (!status.ok()) {
+      context.RespondFailure(status);
+      return;
+    }
+
+    tserver::EndRemoteBootstrapSessionRequestPB end_req;
+    end_req.set_session_id(begin_resp.session_id());
+    end_req.set_is_success(true);
+    tserver::EndRemoteBootstrapSessionResponsePB end_resp;
+    rpc::RpcController end_controller;
+    end_controller.set_timeout(60s);
+    WARN_NOT_OK(
+        proxy.EndRemoteBootstrapSession(end_req, &end_resp, &end_controller),
+        Format("EndRemoteBootstrapSession for tablet $0", req->tablet_id()));
+
+    const auto& cstate = begin_resp.initial_committed_cstate();
+    const auto& superblock = begin_resp.superblock();
+    uint32_t schema_version = 0;
+    for (const auto& table : superblock.kv_store().tables()) {
+      if (table.table_id() == superblock.primary_table_id()) {
+        schema_version = table.schema_version();
+        break;
+      }
+    }
+    ts->SetConsensus(
+        req->tablet_id(), cstate.config(), leader_uuid, cstate.current_term(), schema_version);
+    ts->SetLastReceived(
+        req->tablet_id(), OpId(cstate.current_term(), cstate.config().committed_op_index()));
     context.RespondSuccess();
   }
 
@@ -1538,8 +1647,6 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
                             consensus::GetLastOpIdResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(GetConsensusState, consensus::GetConsensusStateRequestPB,
                             consensus::GetConsensusStateResponsePB)
-  HOLLOW_UNSUPPORTED_METHOD(StartRemoteBootstrap, consensus::StartRemoteBootstrapRequestPB,
-                            consensus::StartRemoteBootstrapResponsePB)
 #undef HOLLOW_UNSUPPORTED_METHOD
 
  private:
@@ -1579,6 +1686,7 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
   }
 
   HollowTServerRegistry* registry_;
+  rpc::ProxyCache* proxy_cache_;
 };
 
 class HollowGenericService : public server::GenericServiceIf {
@@ -3509,7 +3617,8 @@ class MasterLoadBench {
         &messenger_->scheduler(), std::move(generic_service), messenger_->metric_entity());
     RETURN_NOT_OK(messenger_->RegisterService(generic_service_name, generic_service_pool_));
 
-    auto consensus_service = std::make_unique<HollowConsensusService>(metric_entity_, &registry_);
+    auto consensus_service = std::make_unique<HollowConsensusService>(
+        metric_entity_, &registry_, proxy_cache_.get());
     const auto consensus_service_name = consensus_service->service_name();
     consensus_service_pool_ = make_scoped_refptr<rpc::ServicePool>(
         /* max_tasks= */ 10000, [pool = service_thread_pool_](auto) { return pool; },
