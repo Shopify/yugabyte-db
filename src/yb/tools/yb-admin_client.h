@@ -483,6 +483,9 @@ class ClusterAdminClient {
 
   Status RemoveUserTableFromCDCSDKStream(const std::string& stream_id, const std::string& table_id);
 
+  Status AddUserTablesToCDCSDKStream(
+      const std::string& stream_id, const std::vector<std::string>& table_ids);
+
   Status ValidateAndSyncCDCStateEntriesForCDCSDKStream(const std::string& stream_id);
 
   Status CleanupStaleCDCStreams(bool dry_run);

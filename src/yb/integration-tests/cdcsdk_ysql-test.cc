@@ -48,12 +48,14 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 
+#include "yb/util/countdown_latch.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tostring.h"
 
+DECLARE_bool(cdcsdk_enable_add_tables_to_stream);
 DECLARE_bool(enable_quiescent_tablets);
 DECLARE_int32(quiescent_tablet_idle_sec);
 DECLARE_bool(skip_prefix_locks);
@@ -15296,6 +15298,381 @@ TEST_F(CDCSDKYsqlTest, TestTableBoundStreamYbAdminRejectsTableFromDifferentNames
       {Format("ysql.$0", test_namespace_name), "EXPLICIT", "CHANGE", "NOEXPORT_SNAPSHOT",
        "DYNAMIC_TABLES_DISABLED", other_table.table_id()});
   ASSERT_NOK(status);
+}
+
+// A table added to a table-bound gRPC stream streams from the add on, holds retention barriers,
+// survives a master restart, and isn't dropped as never polled.
+TEST_F(CDCSDKYsqlTest, TestAddUserTablesToTableBoundStream) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+  ASSERT_OK(SetUpWithParams(3, 1, /* colocated */ false));
+
+  auto table_0 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_0"));
+  auto table_1 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_1"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets_1;
+  ASSERT_OK(test_client()->GetTablets(
+      table_1, 0, &tablets_1, /* partition_list_version */ nullptr));
+  ASSERT_EQ(tablets_1.size(), 1);
+
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {table_0.table_id()}));
+
+  // Rows written before the add must not stream.
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, $1)", table_1.table_name(), i));
+  }
+
+  ASSERT_OK(ExecuteYBAdminCommand(
+      "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_1.table_id()}));
+
+  std::unordered_set<std::string> expected_tables = {table_0.table_id(), table_1.table_id()};
+  VerifyTablesInStreamMetadata(stream_id, expected_tables, "Waiting for the added table");
+
+  VerifyCDCSDKRetentionBarriers(table_1.table_id(), /* expected */ true);
+
+  ASSERT_OK(ExecuteYBAdminCommand(
+      "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_1.table_id()}));
+
+  ASSERT_OK(test_cluster()->mini_master()->Restart());
+  ASSERT_OK(test_cluster()->WaitForAllTabletServers());
+  VerifyTablesInStreamMetadata(stream_id, expected_tables, "Added table after master restart");
+
+  for (int i = 10; i < 20; ++i) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, $1)", table_1.table_name(), i));
+  }
+
+  // Unpolled for longer than cdcsdk_tablet_not_of_interest_timeout_secs: an added tablet's active
+  // time is the add, not the stream creation, so it is still of interest.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_tablet_not_of_interest_timeout_secs) = 3;
+  SleepFor(MonoDelta::FromSeconds(5 * kTimeMultiplier));
+
+  auto checkpoints = ASSERT_RESULT(GetCDCCheckpoint(stream_id, tablets_1));
+  ASSERT_EQ(checkpoints.size(), 1);
+  ASSERT_NE(checkpoints[0], OpId::Invalid());
+  CDCSDKCheckpointPB cp;
+  cp.set_term(checkpoints[0].term);
+  cp.set_index(checkpoints[0].index);
+
+  GetChangesResponsePB change_resp;
+  ASSERT_OK(WaitForGetChangesToFetchRecords(
+      &change_resp, stream_id, tablets_1, /* expected_count */ 10,
+      /* is_explicit_checkpoint */ true, &cp));
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    if (record.row_message().op() == RowMessage::INSERT) {
+      ASSERT_GE(record.row_message().new_tuple(0).datum_int32(), 10);
+    }
+  }
+  // table_0, bound at creation and never polled, is dropped as not of interest; table_1 stays.
+  VerifyTablesInStreamMetadata(
+      stream_id, {table_1.table_id()}, "Only the unpolled table bound at creation is dropped");
+}
+
+TEST_F(CDCSDKYsqlTest, TestAddUserTablesToStreamCleansUpAfterFailure) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, /* colocated */ false));
+  auto table_0 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_0"));
+  auto table_1 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 3, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_1"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets_1;
+  ASSERT_OK(test_client()->GetTablets(
+      table_1, 0, &tablets_1, /* partition_list_version */ nullptr));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {table_0.table_id()}));
+
+  // Fail the add after it wrote table_1's cdc_state rows.
+  SyncPoint::GetInstance()->SetCallBack(
+      "CreateCDCSDKStream::kBeforeFinalAlterTableBatchFlush",
+      [](void* arg) { *reinterpret_cast<bool*>(arg) = true; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto status = ExecuteYBAdminCommand(
+      "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_1.table_id()});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "Test failure");
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  for (const auto& tablet : tablets_1) {
+    ASSERT_FALSE(ASSERT_RESULT(
+        cdc_state_table.TryFetchEntry({tablet.tablet_id(), stream_id})).has_value());
+  }
+  VerifyTablesInStreamMetadata(
+      stream_id, {table_0.table_id()}, "A failed add leaves the stream unchanged",
+      std::unordered_set<std::string>{});
+
+  ASSERT_OK(ExecuteYBAdminCommand(
+      "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_1.table_id()}));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table_0.table_id(), table_1.table_id()}, "The retried add succeeds",
+      std::unordered_set<std::string>{});
+  for (const auto& tablet : tablets_1) {
+    ASSERT_TRUE(ASSERT_RESULT(
+        cdc_state_table.TryFetchEntry({tablet.tablet_id(), stream_id})).has_value());
+  }
+}
+
+// A split that lands between an add's checks and its commit leaves the children without cdc_state
+// rows; re-running the add writes them from the parent's row.
+TEST_F(CDCSDKYsqlTest, TestAddUserTablesToStreamRerunRepairsSplitChildren) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, /* colocated */ false));
+  auto table_0 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_0"));
+  auto table_1 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_1"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table_1, 0, &tablets, /* partition_list_version */ nullptr));
+  const auto parent_id = tablets[0].tablet_id();
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {table_0.table_id()}));
+  auto add = [&] {
+    return ExecuteYBAdminCommand(
+        "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_1.table_id()});
+  };
+  ASSERT_OK(add());
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, $1)", table_1.table_name(), i));
+  }
+  ASSERT_OK(WaitForFlushTables(
+      {table_1.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
+      /* is_compaction = */ false));
+  ASSERT_OK(SplitTablet(parent_id, &test_cluster_));
+  std::vector<TabletId> children;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        google::protobuf::RepeatedPtrField<master::TabletLocationsPB> now;
+        RETURN_NOT_OK(
+            test_client()->GetTablets(table_1, 0, &now, /* partition_list_version */ nullptr));
+        children.clear();
+        for (const auto& tablet : now) {
+          if (tablet.tablet_id() != parent_id) {
+            children.push_back(tablet.tablet_id());
+          }
+        }
+        return children.size() == 2;
+      },
+      MonoDelta::FromSeconds(60), "Waiting for the split"));
+
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  auto parent = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+      {parent_id, stream_id}, CDCStateTableEntrySelector().IncludeActiveTime()));
+  ASSERT_TRUE(parent.has_value());
+  std::vector<CDCStateTableKey> child_keys;
+  for (const auto& child : children) {
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          return VERIFY_RESULT(cdc_state_table.TryFetchEntry({child, stream_id})).has_value();
+        },
+        MonoDelta::FromSeconds(30), "Waiting for the split's child rows"));
+    child_keys.emplace_back(child, stream_id);
+  }
+  ASSERT_OK(cdc_state_table.DeleteEntries(child_keys));
+
+  ASSERT_OK(add());
+  for (const auto& child : children) {
+    auto entry = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+        {child, stream_id},
+        CDCStateTableEntrySelector().IncludeCheckpoint().IncludeActiveTime()));
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_EQ(*entry->checkpoint, OpId::Min());
+    ASSERT_EQ(*entry->active_time, *parent->active_time);
+  }
+}
+
+TEST_F(CDCSDKYsqlTest, TestAddUserTablesToStreamOneChangeAtATime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, /* colocated */ false));
+  std::vector<YBTableName> tables;
+  for (const auto* suffix : {"_0", "_1", "_2"}) {
+    tables.push_back(ASSERT_RESULT(CreateTable(
+        &test_cluster_, test_namespace_name, kTableName,
+        /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+        /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ suffix)));
+  }
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {tables[0].table_id()}));
+  auto add = [&](const YBTableName& table) {
+    return ExecuteYBAdminCommand(
+        "add_user_tables_to_change_data_stream", {stream_id.ToString(), table.table_id()});
+  };
+
+  CountDownLatch reached(1), release(1);
+  SyncPoint::GetInstance()->SetCallBack(
+      "CreateCDCSDKStream::kBeforeFinalAlterTableBatchFlush", [&](void*) {
+        reached.CountDown();
+        release.Wait();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status first;
+  TestThreadHolder thread_holder;
+  auto se = ScopeExit([&] {
+    release.CountDown();
+    thread_holder.JoinAll();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  thread_holder.AddThreadFunctor([&] { first = add(tables[1]); });
+  ASSERT_TRUE(reached.WaitFor(MonoDelta::FromSeconds(60)));
+
+  for (const auto& status :
+       {add(tables[2]),
+        ExecuteYBAdminCommand(
+            "validate_and_sync_cdc_state_table_entries_on_change_data_stream",
+            {stream_id.ToString()})}) {
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), "is in progress on this stream");
+  }
+
+  release.CountDown();
+  thread_holder.JoinAll();
+  ASSERT_OK(first);
+  ASSERT_OK(add(tables[2]));
+  VerifyTablesInStreamMetadata(
+      stream_id, {tables[0].table_id(), tables[1].table_id(), tables[2].table_id()},
+      "Both adds land once the first is done");
+}
+
+// A gRPC stream created through the PG syntax takes record types from its replica identity map.
+TEST_F(CDCSDKYsqlTest, TestAddUserTablesToPgSyntaxGrpcStreamSetsReplicaIdentity) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, /* colocated */ false));
+  auto table_0 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName, /* num_tablets */ 1));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "pg_grpc_slot", CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT,
+      /* verify_snapshot_name */ false, test_namespace_name, kYbGrpcStreamIndicator));
+  ASSERT_OK(DisableDynamicTableAdditionOnCDCSDKStream(stream_id));
+  auto table_1 = ASSERT_RESULT(
+      CreateTable(&test_cluster_, test_namespace_name, "test_table_1", /* num_tablets */ 1));
+  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
+  ASSERT_FALSE(ASSERT_RESULT(GetCDCStream(stream_id))
+                   .stream()
+                   .replica_identity_map()
+                   .contains(table_1.table_id()));
+
+  ASSERT_OK(ExecuteYBAdminCommand(
+      "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_1.table_id()}));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table_0.table_id(), table_1.table_id()}, "Waiting for the added table");
+  ASSERT_TRUE(ASSERT_RESULT(GetCDCStream(stream_id))
+                  .stream()
+                  .replica_identity_map()
+                  .contains(table_1.table_id()));
+}
+
+TEST_F(CDCSDKYsqlTest, TestAddUserTablesToStreamRejects) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, /* colocated */ false));
+  auto table_0 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_0"));
+  auto table_1 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_1"));
+  auto table_2 = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName,
+      /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+      /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ "_2"));
+
+  auto bound = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {table_0.table_id(), table_1.table_id()}));
+  auto add = [&](const xrepl::StreamId& stream_id, const std::string& table_ids) {
+    return ExecuteYBAdminCommand(
+        "add_user_tables_to_change_data_stream", {stream_id.ToString(), table_ids});
+  };
+  auto assert_rejected = [&](const Status& status, const std::string& reason) {
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), reason);
+  };
+
+  // Holds the background removal, so the table is queued for removal but still in the stream.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_table_processing_limit_per_run) = 0;
+  ASSERT_OK(RemoveUserTableFromCDCSDKStream(bound, table_1.table_id()));
+  assert_rejected(add(bound, table_1.table_id()), "is being removed");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_table_processing_limit_per_run) = 2;
+  VerifyTablesInStreamMetadata(
+      bound, {table_0.table_id()}, "Waiting for the table removal",
+      std::unordered_set<std::string>{table_1.table_id()});
+  assert_rejected(add(bound, table_1.table_id()), "can't be added back");
+  assert_rejected(add(bound, table_2.table_id() + ","), "Empty table id");
+
+  assert_rejected(add(bound, "000000000000000000000000000dummy"), "does not exist");
+
+  const std::string other_ns = "other_db";
+  ASSERT_OK(CreateDatabase(&test_cluster_, other_ns, /* colocated */ false));
+  auto other_table = ASSERT_RESULT(CreateTable(&test_cluster_, other_ns, kTableName));
+  assert_rejected(add(bound, other_table.table_id()), "is not in the stream's namespace");
+
+  auto dynamic_stream = ASSERT_RESULT(CreateConsistentSnapshotStream());
+  assert_rejected(add(dynamic_stream, table_2.table_id()), "DYNAMIC_TABLES_DISABLED");
+
+  // A database with gRPC streams can't have a replication slot.
+  const std::string lr_ns = "lr_db";
+  ASSERT_OK(CreateDatabase(&test_cluster_, lr_ns, /* colocated */ false));
+  auto lr_table = ASSERT_RESULT(CreateTable(&test_cluster_, lr_ns, kTableName));
+  auto logical_stream = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "logical_slot", CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, /* verify_snapshot_name */ false,
+      lr_ns));
+  assert_rejected(add(logical_stream, lr_table.table_id()), "Logical replication streams");
+
+  ASSERT_OK(CreateColocatedObjects(&test_cluster_));
+  auto colocated = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "test1"));
+  assert_rejected(add(bound, colocated.table_id()), "is colocated");
+
+  auto export_stream = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::EXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {table_0.table_id()}));
+  assert_rejected(add(export_stream, table_2.table_id()), "NOEXPORT_SNAPSHOT");
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = false;
+  assert_rejected(add(bound, table_2.table_id()), "cdcsdk_enable_add_tables_to_stream");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+
+  VerifyTablesInStreamMetadata(
+      bound, {table_0.table_id()}, "Rejected adds leave the stream unchanged",
+      std::unordered_set<std::string>{table_1.table_id()});
+
+  ASSERT_OK(add(bound, Format("$0,$0", table_2.table_id())));
+  VerifyTablesInStreamMetadata(
+      bound, {table_0.table_id(), table_2.table_id()}, "Waiting for the added table",
+      std::unordered_set<std::string>{table_1.table_id()});
+  auto info = ASSERT_RESULT(GetDBStreamInfo(bound));
+  ASSERT_EQ(
+      std::count_if(
+          info.table_info().begin(), info.table_info().end(),
+          [&](const auto& t) { return t.table_id() == table_2.table_id(); }),
+      1);
 }
 
 TEST_F(CDCSDKYsqlTest, TestCreateStreamWithBatchedAlterTables) {

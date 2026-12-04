@@ -2580,6 +2580,26 @@ Status remove_user_table_from_change_data_stream_action(
   return Status::OK();
 }
 
+const auto add_user_tables_to_change_data_stream_args =
+    "<stream_id> <comma_separated_list_of_table_ids>";
+Status add_user_tables_to_change_data_stream_action(
+    const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
+  if (args.size() != 2) {
+    return ClusterAdminCli::kInvalidArguments;
+  }
+
+  const string stream_id = args[0];
+  std::vector<std::string> table_ids;
+  boost::split(table_ids, args[1], boost::is_any_of(","));
+  if (std::ranges::any_of(table_ids, [](const auto& id) { return id.empty(); })) {
+    return STATUS(InvalidArgument, "Empty table id in the table id list");
+  }
+  string msg = Format("Failed to add tables $0 to CDC stream $1", args[1], stream_id);
+
+  RETURN_NOT_OK_PREPEND(client->AddUserTablesToCDCSDKStream(stream_id, table_ids), msg);
+  return Status::OK();
+}
+
 const auto validate_and_sync_cdc_state_table_entries_on_change_data_stream_args = "<stream_id>";
 Status validate_and_sync_cdc_state_table_entries_on_change_data_stream_action(
     const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
@@ -3704,6 +3724,7 @@ void ClusterAdminCli::RegisterCommandHandlers() {
   REGISTER_COMMAND(pause_replication_slot);
   REGISTER_COMMAND(release_replication_slot);
   REGISTER_COMMAND(remove_user_table_from_change_data_stream);
+  REGISTER_COMMAND(add_user_tables_to_change_data_stream);
   REGISTER_COMMAND(validate_and_sync_cdc_state_table_entries_on_change_data_stream);
   REGISTER_COMMAND(cleanup_stale_cdc_streams);
   // xCluster Source commands

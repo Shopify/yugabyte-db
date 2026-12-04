@@ -1063,6 +1063,23 @@ message IsXClusterFailoverDoneResponsePB {
   optional AppStatusPB failover_error = 3;
 }
 
+// Adds existing user tables to a gRPC CDCSDK stream that was created with NOEXPORT_SNAPSHOT and has
+// dynamic table addition disabled. The added tables stream from add_time on, with no snapshot.
+message AddTablesToCDCSDKStreamRequestPB {
+  optional string stream_id = 1;
+  repeated string table_ids = 2;
+}
+
+message AddTablesToCDCSDKStreamResponsePB {
+  optional MasterErrorPB error = 1;
+  repeated string added_table_ids = 2;
+  // Tables that were already part of the stream.
+  repeated string skipped_table_ids = 3;
+  // The added tables' start: GetChanges streams their commits after add_time and none at or before
+  // it. A backfill of rows written before the add reads at add_time.
+  optional fixed64 add_time = 4;
+}
+
 service MasterReplication {
   option (yb.rpc.custom_service_name) = "yb.master.MasterService";
 
@@ -1218,6 +1235,8 @@ service MasterReplication {
   // Introduced for bug (#22876, #22773)
   rpc RemoveTablesFromCDCSDKStream (RemoveTablesFromCDCSDKStreamRequestPB)
       returns (RemoveTablesFromCDCSDKStreamResponsePB);
+  rpc AddTablesToCDCSDKStream (AddTablesToCDCSDKStreamRequestPB)
+      returns (AddTablesToCDCSDKStreamResponsePB);
 
   rpc AlterPublicationAddTables(AlterPublicationAddTablesRequestPB)
       returns (AlterPublicationAddTablesResponsePB);
