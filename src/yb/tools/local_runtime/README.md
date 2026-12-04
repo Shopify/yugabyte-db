@@ -25,6 +25,10 @@ build/latest/bin/yb-local-readonly \
   --data_dir "$PWD/build/local-runtime/readonly-dev" --sql_port 15433
 ```
 
+In an LTO build (`--full-lto`, as release packages use) that target is the statically linked,
+whole-program-optimized executable, built from `yb-local-readonly-dynamic` as `yb-server` is from
+`yb-master-dynamic`.
+
 Use a new directory initially. Startup emits a one-line JSON readiness record on stdout
 after SQL verification; process logs go to stderr, at WARNING and above unless
 `--minloglevel=0` is passed. The record has `protocol_version`

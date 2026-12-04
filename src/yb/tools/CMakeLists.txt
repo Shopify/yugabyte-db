@@ -130,9 +130,26 @@ target_link_libraries(yb_local_readonly
   yb_docdb pg_client_proto tserver_shared tserver server_process yb_pgwrapper
   yb_local_catalog_transaction)
 
-add_executable(yb-local-readonly EXCLUDE_FROM_ALL local_runtime/pg_local_readonly_main.cc)
+# In an LTO build this executable is yb-local-readonly-dynamic, and the yb-local-readonly that
+# ships is its statically linked, whole-program-optimized form, as yb-server is for the master and
+# tablet server. The runtime spends its time in DocDB, RocksDB and protobuf code that is otherwise
+# spread over dozens of shared libraries, with every call between them through the PLT.
+set(YB_LOCAL_READONLY_DYNAMIC_EXE_NAME "yb-local-readonly${YB_DYNAMICALLY_LINKED_EXE_SUFFIX}")
+add_executable("${YB_LOCAL_READONLY_DYNAMIC_EXE_NAME}" EXCLUDE_FROM_ALL
+  local_runtime/pg_local_readonly_main.cc)
 # PgWrapper references flags defined in tserver; the local runtime constructs no TabletServer.
-target_link_libraries(yb-local-readonly yb_local_readonly pq_utils tserver)
+set(YB_LOCAL_READONLY_EXE_DEPS yb_local_readonly pq_utils tserver)
+if(YB_LTO_ENABLED)
+  # As for yb-master: docdb calls the ybgate C API in yb_pgbackend and links it PRIVATE, so the
+  # flattened LTO link needs it on the executable's link line for lto.py to pull in its objects.
+  list(APPEND YB_LOCAL_READONLY_EXE_DEPS yb_pgbackend)
+endif()
+target_link_libraries("${YB_LOCAL_READONLY_DYNAMIC_EXE_NAME}" ${YB_LOCAL_READONLY_EXE_DEPS})
+yb_add_lto_target("${YB_LOCAL_READONLY_DYNAMIC_EXE_NAME}" yb-local-readonly "" EXCLUDE_FROM_ALL)
+if(YB_LTO_ENABLED AND TARGET yb-local-readonly)
+  # A whole-program link needs over 13 GiB of memory, so this one follows yb-server's.
+  add_dependencies(yb-local-readonly yb-server)
+endif()
 
 add_executable(sst_dump sst_dump.cc)
 target_link_libraries(sst_dump
@@ -265,7 +282,13 @@ ADD_YB_TEST(local_runtime/pg_local_ysql-test)
 YB_TEST_TARGET_LINK_LIBRARIES(local_runtime/pg_local_ysql-test yb_local_pg_store yb_local_readonly)
 ADD_YB_TEST(local_runtime/pg_local_readonly-test)
 YB_TEST_TARGET_LINK_LIBRARIES(local_runtime/pg_local_readonly-test yb_local_readonly)
-ADD_YB_TEST_DEPENDENCIES(local_runtime/pg_local_readonly-test yb-local-readonly)
+if(TARGET yb-local-readonly)
+  ADD_YB_TEST_DEPENDENCIES(local_runtime/pg_local_readonly-test yb-local-readonly)
+else()
+  # An LTO build that skips the final link has only the dynamically linked executable.
+  ADD_YB_TEST_DEPENDENCIES(
+    local_runtime/pg_local_readonly-test "${YB_LOCAL_READONLY_DYNAMIC_EXE_NAME}")
+endif()
 ADD_YB_TEST(yb-bulk_load-test)
 ADD_YB_TEST_DEPENDENCIES(yb-bulk_load-test
   yb-generate_partitions_main
