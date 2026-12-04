@@ -4645,6 +4645,39 @@ Status ClusterAdminClient::RemoveUserTableFromCDCSDKStream(
   return Status::OK();
 }
 
+Status ClusterAdminClient::AddUserTablesToCDCSDKStream(
+    const std::string& stream_id, const std::vector<std::string>& table_ids) {
+  master::AddTablesToCDCSDKStreamRequestPB req;
+  master::AddTablesToCDCSDKStreamResponsePB resp;
+
+  req.set_stream_id(stream_id);
+  for (const auto& table_id : table_ids) {
+    req.add_table_ids(table_id);
+  }
+
+  RpcController rpc;
+  // Setting the retention barriers waits for an AlterTable on every tablet of the added tables.
+  rpc.set_timeout(MonoDelta::FromSeconds(std::max(timeout_.ToSeconds(), 300.0)));
+  RETURN_NOT_OK(master_replication_proxy_->AddTablesToCDCSDKStream(req, &resp, &rpc));
+
+  if (resp.has_error()) {
+    cout << "Error adding tables to CDC stream: " << resp.error().status().message() << endl;
+    return StatusFromPB(resp.error().status());
+  }
+
+  for (const auto& table_id : resp.added_table_ids()) {
+    cout << "Added table: " << table_id << " to stream: " << stream_id << "\n";
+  }
+  for (const auto& table_id : resp.skipped_table_ids()) {
+    cout << "Table: " << table_id << " already in stream: " << stream_id << "\n";
+  }
+  if (resp.has_add_time()) {
+    cout << "Add time: " << resp.add_time() << "\n";
+  }
+
+  return Status::OK();
+}
+
 Status ClusterAdminClient::ValidateAndSyncCDCStateEntriesForCDCSDKStream(
     const std::string& stream_id) {
   master::ValidateAndSyncCDCStateEntriesForCDCSDKStreamRequestPB req;

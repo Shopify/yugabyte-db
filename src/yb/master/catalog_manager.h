@@ -1707,6 +1707,20 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const RemoveUserTableFromCDCSDKStreamRequestPB* req,
       RemoveUserTableFromCDCSDKStreamResponsePB* resp, rpc::RpcContext* rpc);
 
+  // One add of tables or validate-and-sync at a time per stream; TryAgain if one is running.
+  Status StartCDCSDKStreamCDCStateChange(const xrepl::StreamId& stream_id)
+      EXCLUDES(cdcsdk_stream_cdc_state_change_mutex_);
+  void EndCDCSDKStreamCDCStateChange(const xrepl::StreamId& stream_id)
+      EXCLUDES(cdcsdk_stream_cdc_state_change_mutex_);
+
+  Status RepairCDCSDKStreamTablesAfterAdd(
+      const xrepl::StreamId& stream_id, const std::unordered_set<TableId>& table_ids)
+      EXCLUDES(mutex_);
+
+  Status AddTablesToCDCSDKStream(
+      const AddTablesToCDCSDKStreamRequestPB* req, AddTablesToCDCSDKStreamResponsePB* resp,
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
+
   Status ValidateAndSyncCDCStateEntriesForCDCSDKStream(
       const ValidateAndSyncCDCStateEntriesForCDCSDKStreamRequestPB* req,
       ValidateAndSyncCDCStateEntriesForCDCSDKStreamResponsePB* resp, rpc::RpcContext* rpc);
@@ -3892,6 +3906,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // function: 'FindAllNonEligibleTablesInCDCSDKStream'.
   std::unordered_map<NamespaceId, std::unordered_set<TableId>>
       namespace_to_cdcsdk_non_eligible_table_map_ GUARDED_BY(cdcsdk_non_eligible_table_mutex_);
+
+  mutable MutexType cdcsdk_stream_cdc_state_change_mutex_;
+  // Streams with an AddTablesToCDCSDKStream or a ValidateAndSyncCDCStateEntriesForCDCSDKStream in
+  // progress: one at a time per stream, since the add's steps aren't atomic.
+  std::unordered_set<xrepl::StreamId> cdcsdk_streams_with_cdc_state_change_in_progress_
+      GUARDED_BY(cdcsdk_stream_cdc_state_change_mutex_);
 
   mutable MutexType cdcsdk_unqualified_table_removal_mutex_;
   // In-memory map containing user tables to be removed from a CDCSDK stream. Will be
