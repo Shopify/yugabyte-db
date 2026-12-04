@@ -1001,6 +1001,30 @@ TEST_F(LoadBalancerMockedTest, TestLeaderBlacklist) {
   LOG(INFO) << "Leader distribution: 2 1 1 -OR- 1 2 1";
 }
 
+// A leader on a leader blacklisted tserver that the placement of the table does not allow must
+// still move. No tserver is in zone d, so the replica cannot leave ts0.
+TEST_F(LoadBalancerMockedTest, TestLeaderBlacklistOnTServerOutsidePlacement) {
+  // ts0, ts1, ts2 are in zones a, b, c. Leaders of the 4 tablets are on ts0, ts1, ts2, ts0.
+  PrepareTestStateMultiAz();
+  SetupClusterConfig({"b", "c", "d"}, &replication_info_);
+  AddLeaderBlacklist(ts_descs_[0]->permanent_uuid());
+
+  // Both leaders leave ts0.
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+    std::string tablet_id, from_ts, to_ts;
+    ASSERT_TRUE(ASSERT_RESULT(HandleLeaderMoves(&tablet_id, &from_ts, &to_ts)));
+    ASSERT_EQ(from_ts, ts_descs_[0]->permanent_uuid());
+    MoveTabletLeader(
+        tablet_map_[tablet_id].get(),
+        to_ts == ts_descs_[1]->permanent_uuid() ? ts_descs_[1] : ts_descs_[2]);
+  }
+
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  std::string placeholder;
+  ASSERT_FALSE(ASSERT_RESULT(HandleLeaderMoves(&placeholder, &placeholder, &placeholder)));
+}
+
 // Global leader balancing moves a leader when the per-table leader variance is below the minimum
 // but the global one is not. Tablets of tables the run skipped are missing from the global counts,
 // but unlike for tablet moves they do not widen the global minimum, as a leader move is cheap to
