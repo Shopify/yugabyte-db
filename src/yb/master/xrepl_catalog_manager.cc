@@ -31,6 +31,7 @@
 #include "yb/common/pg_system_attr.h"
 #include "yb/common/xcluster_util.h"
 
+#include "yb/consensus/consensus.proxy.h"
 #include "yb/docdb/docdb_pgapi.h"
 
 #include "yb/master/alter_table_batch_tracker.h"
@@ -131,6 +132,10 @@ DEFINE_test_flag(bool, cdcsdk_add_indexes_to_stream, false, "Allows addition of 
 DEFINE_test_flag(int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
     "Delay a publication DDL's master RPC after it adds the tables to the streams, just before it "
     "answers OK.");
+
+DEFINE_RUNTIME_bool(cdcsdk_enable_transfer_tables_between_streams, false,
+    "Allows moving user tables between table-bound CDCSDK streams with the yb-admin command "
+    "transfer_user_tables_between_change_data_streams.");
 
 DEFINE_RUNTIME_bool(cdcsdk_enable_add_tables_to_stream, false,
     "Allows adding existing user tables to a table-bound CDCSDK stream with the yb-admin command "
@@ -6957,6 +6962,521 @@ Status CatalogManager::AddTablesToCDCSDKStream(
   resp->set_add_time(add_time.ToUint64());
   LOG_WITH_FUNC(INFO) << "Added tables " << AsString(to_add) << " to CDC stream " << stream_id
                       << " at " << add_time;
+  return Status::OK();
+}
+
+// A transferred tablet resumes on the target where the source's checkpoint stands, so nothing is
+// lost between the two connectors, and only what the source delivered past that checkpoint is
+// delivered twice. The target's rows are written first, then the target gains the tables, then the
+// source loses them: the target's rows hold the tablets' retention from the first step on.
+namespace {
+
+// Asks each tablet's leader for the op id of the last entry it received. Uses consensus
+// GetLastOpId: the cdc service's GetLatestEntryOpId aborts active transactions on the tablet.
+Result<std::map<TabletId, OpId>> FetchLatestEntryOpIds(
+    const std::vector<TabletInfoPtr>& tablets, CoarseTimePoint deadline) {
+  std::map<TabletId, OpId> result;
+  for (const auto& tablet : tablets) {
+    auto ts = VERIFY_RESULT(tablet->GetLeader());
+    std::shared_ptr<consensus::ConsensusServiceProxy> proxy;
+    RETURN_NOT_OK(ts->GetProxy(&proxy));
+    consensus::GetLastOpIdRequestPB req;
+    req.set_dest_uuid(ts->permanent_uuid());
+    req.set_tablet_id(tablet->id());
+    req.set_opid_type(consensus::OpIdType::RECEIVED_OPID);
+    consensus::GetLastOpIdResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_deadline(deadline);
+    RETURN_NOT_OK(proxy->GetLastOpId(req, &resp, &rpc));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    result[tablet->id()] = OpId::FromPB(resp.opid());
+  }
+  return result;
+}
+
+}  // namespace
+
+Status CatalogManager::TransferTablesBetweenCDCSDKStreams(
+    const TransferTablesBetweenCDCSDKStreamsRequestPB* req,
+    TransferTablesBetweenCDCSDKStreamsResponsePB* resp, rpc::RpcContext* rpc,
+    const LeaderEpoch& epoch) {
+  LOG(INFO) << "Servicing TransferTablesBetweenCDCSDKStreams request from " << RequestorString(rpc)
+            << ": " << req->ShortDebugString();
+
+  if (!FLAGS_cdcsdk_enable_transfer_tables_between_streams) {
+    RETURN_INVALID_REQUEST_STATUS(
+        "Transferring tables between CDC streams is disabled "
+        "(cdcsdk_enable_transfer_tables_between_streams)");
+  }
+  if (!FLAGS_cdcsdk_enable_dynamic_table_addition_with_table_cleanup) {
+    RETURN_INVALID_REQUEST_STATUS(
+        "Removal of user tables from a CDC stream is disallowed in the middle of an upgrade");
+  }
+  if (!req->has_source_stream_id() || !req->has_target_stream_id() || req->table_ids().empty()) {
+    RETURN_INVALID_REQUEST_STATUS(
+        "Source and target stream IDs and at least one table ID are required");
+  }
+
+  auto source_id = VERIFY_RESULT(xrepl::StreamId::FromString(req->source_stream_id()));
+  auto target_id = VERIFY_RESULT(xrepl::StreamId::FromString(req->target_stream_id()));
+  if (source_id == target_id) {
+    RETURN_INVALID_REQUEST_STATUS("The source and target streams must differ");
+  }
+
+  CDCStreamInfoPtr source, target;
+  bool source_lr = false, target_lr = false;
+  {
+    SharedLock lock(mutex_);
+    source = FindPtrOrNull(cdc_stream_map_, source_id);
+    target = FindPtrOrNull(cdc_stream_map_, target_id);
+    source_lr = source && IsCdcLogicalReplicationStream(*source);
+    target_lr = target && IsCdcLogicalReplicationStream(*target);
+  }
+  RETURN_NOT_OK(ValidateStreamForTableRemoval(source));
+  RETURN_NOT_OK(ValidateStreamForTableRemoval(target));
+  if (source_lr || target_lr || source->IsCdcsdkYsqlPublicationsBoundStream() ||
+      target->IsCdcsdkYsqlPublicationsBoundStream()) {
+    return STATUS(
+        NotSupported,
+        "Logical replication streams and streams bound to a publication get their tables from the "
+        "publication");
+  }
+  if (!source->IsDynamicTableAdditionDisabled() || !target->IsDynamicTableAdditionDisabled()) {
+    return STATUS(
+        NotSupported,
+        "Both streams must have dynamic table addition disabled (DYNAMIC_TABLES_DISABLED)");
+  }
+
+  RETURN_NOT_OK(StartCDCSDKStreamCDCStateChange(source_id));
+  auto se_source = ScopeExit([this, &source_id] { EndCDCSDKStreamCDCStateChange(source_id); });
+  RETURN_NOT_OK(StartCDCSDKStreamCDCStateChange(target_id));
+  auto se_target = ScopeExit([this, &target_id] { EndCDCSDKStreamCDCStateChange(target_id); });
+
+  struct StreamTables {
+    NamespaceId ns_id;
+    std::unordered_set<TableId> bound, removed;
+    std::string record_type;
+    google::protobuf::Map<std::string, PgReplicaIdentity> replica_identities;
+  };
+  auto read = [](const CDCStreamInfoPtr& stream) {
+    StreamTables tables;
+    auto l = stream->LockForRead();
+    tables.ns_id = l->namespace_id();
+    tables.bound.insert(l->table_id().begin(), l->table_id().end());
+    tables.removed.insert(l->unqualified_table_id().begin(), l->unqualified_table_id().end());
+    tables.replica_identities = l->pb.replica_identity_map();
+    for (const auto& option : l->pb.options()) {
+      if (option.key() == cdc::kRecordType) {
+        tables.record_type = option.value();
+      }
+    }
+    return tables;
+  };
+  auto source_tables = read(source);
+  auto target_tables = read(target);
+  // GetChanges on the target skips every commit at or before this time, whatever its checkpoint.
+  uint64_t target_snapshot_time = 0;
+  {
+    auto l = target->LockForRead();
+    if (!l->pb.has_cdcsdk_stream_metadata() ||
+        l->pb.cdcsdk_stream_metadata().consistent_snapshot_option() !=
+            CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT) {
+      return STATUS(
+          NotSupported, "The target stream must have been created with NOEXPORT_SNAPSHOT");
+    }
+    target_snapshot_time = l->pb.cdcsdk_stream_metadata().snapshot_time();
+  }
+  if (source_tables.ns_id != target_tables.ns_id) {
+    RETURN_INVALID_REQUEST_STATUS("The source and target streams are in different namespaces");
+  }
+  if (source_tables.record_type != target_tables.record_type ||
+      source_tables.replica_identities.empty() != target_tables.replica_identities.empty()) {
+    return STATUS(NotSupported, "The source and target streams emit different record types");
+  }
+
+  std::map<TabletId, OpId> override_checkpoints;
+  std::map<TabletId, uint64_t> override_safe_times;
+  for (const auto& checkpoint : req->source_checkpoints()) {
+    if (!checkpoint.has_term() || !checkpoint.has_index()) {
+      return STATUS_FORMAT(
+          InvalidArgument, "Checkpoint for tablet $0 has no op id", checkpoint.tablet_id());
+    }
+    override_checkpoints[checkpoint.tablet_id()] = OpId(checkpoint.term(), checkpoint.index());
+    if (checkpoint.has_cdc_sdk_safe_time()) {
+      override_safe_times[checkpoint.tablet_id()] = checkpoint.cdc_sdk_safe_time();
+    }
+  }
+
+  std::vector<TableId> to_transfer, to_finish;
+  std::unordered_map<TableId, std::set<TabletId>> active_tablets, all_tablets;
+  std::unordered_map<TabletId, TabletInfoPtr> active_tablet_infos;
+  std::unordered_map<TabletId, TabletId> split_parent;
+  std::set<TableId> seen;
+  for (const auto& table_id : req->table_ids()) {
+    if (!seen.insert(table_id).second) {
+      continue;
+    }
+    const bool in_source = source_tables.bound.contains(table_id);
+    const bool in_target = target_tables.bound.contains(table_id);
+    if (in_target && !in_source) {
+      resp->add_skipped_table_ids(table_id);
+      continue;
+    }
+    if (target_tables.removed.contains(table_id)) {
+      return STATUS_FORMAT(
+          InvalidArgument, "Table $0 was removed from stream $1 and can't be added back", table_id,
+          target_id);
+    }
+    if (!in_source) {
+      return STATUS_FORMAT(InvalidArgument, "Table $0 is not in stream $1", table_id, source_id);
+    }
+    // A removal in progress may delete the source rows while they are being copied.
+    if (!in_target && source_tables.removed.contains(table_id)) {
+      return STATUS_FORMAT(
+          TryAgain, "Table $0 is being removed from stream $1", table_id, source_id);
+    }
+    if (in_target) {
+      // A table added to the target separately starts there at its add, not at the source's
+      // position, so removing it from the source could lose what lies between.
+      if (!source_tables.removed.contains(table_id)) {
+        return STATUS_FORMAT(
+            InvalidArgument,
+            "Table $0 is in both streams but wasn't transferred to stream $1; remove it from one "
+            "of them first", table_id, target_id);
+      }
+      // A re-run of a transfer whose source removal is still pending.
+      to_finish.push_back(table_id);
+      continue;
+    }
+    auto table = VERIFY_RESULT(FindTableById(table_id));
+    {
+      auto l = table->LockForRead();
+      if (l->started_hiding_or_deleting() || !l->visible_to_client()) {
+        return STATUS_FORMAT(NotFound, "Table $0 is being deleted or is hidden", table_id);
+      }
+      if (!IsTableEligibleForCDCSDKStream(
+              table, l, /*check_schema=*/true, target->IsTablesWithoutPrimaryKeyAllowed(),
+              /*allow_cdc_used_syscatalog_tables=*/false)) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Table $0 can't be part of stream $1", table_id, target_id);
+      }
+    }
+    if (table->colocated()) {
+      return STATUS_FORMAT(NotSupported, "Table $0 is colocated, which isn't supported", table_id);
+    }
+    for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+      active_tablets[table_id].insert(tablet->id());
+      active_tablet_infos[tablet->id()] = tablet;
+    }
+    for (const auto& tablet : VERIFY_RESULT(table->GetTabletsIncludeInactive())) {
+      all_tablets[table_id].insert(tablet->id());
+      split_parent[tablet->id()] = tablet->LockForRead()->pb.split_parent_tablet_id();
+    }
+    to_transfer.push_back(table_id);
+  }
+
+  {
+    const auto max_safe_time = Clock()->MaxGlobalNow().ToUint64();
+    std::vector<TabletInfoPtr> positioned;
+    for (const auto& checkpoint : req->source_checkpoints()) {
+      // Positions are gathered before the call, so a tablet can have split since, or its table can
+      // already be in the target stream. Its stored checkpoint is used instead.
+      auto tablet = active_tablet_infos.find(checkpoint.tablet_id());
+      if (tablet == active_tablet_infos.end()) {
+        if (override_checkpoints.erase(checkpoint.tablet_id())) {
+          override_safe_times.erase(checkpoint.tablet_id());
+          resp->add_ignored_checkpoint_tablet_ids(checkpoint.tablet_id());
+        }
+        continue;
+      }
+      if (checkpoint.has_cdc_sdk_safe_time() && checkpoint.cdc_sdk_safe_time() > max_safe_time) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Checkpoint for tablet $0 has a safe time in the future",
+            checkpoint.tablet_id());
+      }
+      positioned.push_back(tablet->second);
+    }
+    // A position past what the tablet has written can't be one the source delivered.
+    auto latest = VERIFY_RESULT(FetchLatestEntryOpIds(positioned, rpc->GetClientDeadline()));
+    for (const auto& [tablet_id, op_id] : override_checkpoints) {
+      if (auto it = latest.find(tablet_id); it != latest.end() && op_id > it->second) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Checkpoint $0 for tablet $1 is past the tablet's latest entry $2",
+            op_id, tablet_id, it->second);
+      }
+    }
+  }
+
+  std::vector<cdc::CDCStateTableKey> written;
+  auto se_cleanup = CancelableScopeExit([this, &written, &target_id, &epoch] {
+    if (written.empty()) {
+      return;
+    }
+    // After a leadership change, a retry on the new leader may own these rows.
+    if (auto status = IsEpochValid(epoch); !status.ok()) {
+      LOG(WARNING) << "Not deleting cdc_state entries of a failed transfer to stream " << target_id
+                   << ": " << status;
+      return;
+    }
+    WARN_NOT_OK(
+        cdc_state_table_->DeleteEntries(written),
+        Format("Failed to delete cdc_state entries of a failed transfer to stream $0", target_id));
+  });
+
+  if (!to_transfer.empty()) {
+    std::map<TabletId, cdc::CDCStateTableEntry> source_rows;
+    std::vector<cdc::CDCStateTableKey> keys;
+    for (const auto& [_, tablets] : all_tablets) {
+      for (const auto& tablet_id : tablets) {
+        keys.emplace_back(tablet_id, source_id);
+      }
+    }
+    auto rows = VERIFY_RESULT(cdc_state_table_->TryFetchEntries(
+        keys, cdc::CDCStateTableEntrySelector()
+                  .IncludeCheckpoint()
+                  .IncludeActiveTime()
+                  .IncludeCDCSDKSafeTime()
+                  .IncludeLastReplicationTime()
+                  .IncludeSnapshotKey()));
+    for (auto& row : rows) {
+      if (row) {
+        source_rows.emplace(row->key.tablet_id, std::move(*row));
+      }
+    }
+
+    const auto now = static_cast<uint64_t>(GetCurrentTimeMicros());
+    uint64_t source_creation_time;
+    bool source_noexport;
+    {
+      auto l = source->LockForRead();
+      source_creation_time = l->pb.stream_creation_time();
+      source_noexport = l->pb.has_cdcsdk_stream_metadata() &&
+                        l->pb.cdcsdk_stream_metadata().consistent_snapshot_option() ==
+                            CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT;
+    }
+    std::map<TabletId, cdc::CDCStateTableEntry> by_tablet;
+    for (const auto& table_id : to_transfer) {
+      for (const auto& tablet_id : all_tablets[table_id]) {
+        auto it = source_rows.find(tablet_id);
+        const bool active = active_tablets[table_id].contains(tablet_id);
+        if (it == source_rows.end()) {
+          if (active) {
+            return STATUS_FORMAT(
+                TryAgain, "Stream $0 has no cdc_state entry for tablet $1 of table $2; retry",
+                source_id, tablet_id, table_id);
+          }
+          continue;
+        }
+        const auto& row = it->second;
+        if (!row.checkpoint || *row.checkpoint == OpId::Invalid() ||
+            *row.checkpoint == OpId::Max()) {
+          if (active) {
+            return STATUS_FORMAT(
+                TryAgain, "Tablet $0 of table $1 has no usable checkpoint on stream $2; retry",
+                tablet_id, table_id, source_id);
+          }
+          continue;
+        }
+        // The tservers release an expired or never-read row's retention; reviving it would lose
+        // changes. The margin covers a row that would expire while the transfer runs.
+        if (row.active_time) {
+          const uint64_t retention_us = FLAGS_cdc_intent_retention_ms * 1000ULL;
+          const uint64_t margin_us = std::max<uint64_t>(60'000'000ULL, retention_us / 20);
+          if (*row.active_time + retention_us < now + margin_us) {
+            return STATUS_FORMAT(
+                IllegalState, "Tablet $0 of table $1 is expired on stream $2", tablet_id, table_id,
+                source_id);
+          }
+          if (*row.active_time == source_creation_time &&
+              *row.active_time + FLAGS_cdcsdk_tablet_not_of_interest_timeout_secs * 1000000ULL <
+                  now) {
+            return STATUS_FORMAT(
+                IllegalState, "Tablet $0 of table $1 is not of interest on stream $2", tablet_id,
+                table_id, source_id);
+          }
+        }
+        // A NOEXPORT_SNAPSHOT stream's rows can carry an empty snapshot_key without any snapshot.
+        if (active && row.snapshot_key && !source_noexport) {
+          return STATUS_FORMAT(
+              IllegalState, "Tablet $0 of table $1 is still being snapshotted on stream $2",
+              tablet_id, table_id, source_id);
+        }
+        cdc::CDCStateTableEntry entry(tablet_id, target_id);
+        entry.checkpoint = *row.checkpoint;
+        entry.cdc_sdk_safe_time = row.cdc_sdk_safe_time;
+        if (auto o = override_checkpoints.find(tablet_id);
+            o != override_checkpoints.end() && o->second >= *row.checkpoint) {
+          entry.checkpoint = o->second;
+          if (auto t = override_safe_times.find(tablet_id); t != override_safe_times.end()) {
+            entry.cdc_sdk_safe_time = std::max(t->second, row.cdc_sdk_safe_time.value_or(0));
+          }
+        }
+        entry.active_time = now;
+        entry.last_replication_time = row.last_replication_time;
+        by_tablet.emplace(tablet_id, std::move(entry));
+      }
+    }
+    // A split child nobody polled yet resumes through its parent, so the parent's position counts.
+    for (const auto& table_id : to_transfer) {
+      for (const auto& tablet_id : active_tablets[table_id]) {
+        const auto* entry = &by_tablet.at(tablet_id);
+        if (!entry->last_replication_time) {
+          if (auto parent = by_tablet.find(split_parent[tablet_id]); parent != by_tablet.end()) {
+            entry = &parent->second;
+          }
+        }
+        if (entry->cdc_sdk_safe_time.value_or(0) < target_snapshot_time) {
+          return STATUS_FORMAT(
+              IllegalState,
+              "Tablet $0 of table $1 hands over at $2, before stream $3 was created ($4), whose "
+              "reads skip earlier commits; pass a later source checkpoint or use another target",
+              entry->key.tablet_id, table_id, HybridTime(entry->cdc_sdk_safe_time.value_or(0)),
+              target_id, HybridTime(target_snapshot_time));
+        }
+      }
+    }
+    std::vector<cdc::CDCStateTableEntry> entries;
+    for (auto& [tablet_id, entry] : by_tablet) {
+      written.emplace_back(tablet_id, target_id);
+      entries.push_back(std::move(entry));
+    }
+    RETURN_NOT_OK(cdc_state_table_->UpsertEntries(entries));
+
+    // The target's slot entry, when it has one, must not restart after its tablets' safe times;
+    // the CDC background task refuses a slot whose restart time is past them.
+    {
+      uint64_t min_safe_time = std::numeric_limits<uint64_t>::max();
+      for (const auto& entry : entries) {
+        if (entry.cdc_sdk_safe_time) {
+          min_safe_time = std::min(min_safe_time, *entry.cdc_sdk_safe_time);
+        }
+      }
+      auto slot = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+          {kCDCSDKSlotEntryTabletId, target_id},
+          cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
+      if (slot && slot->record_id_commit_time && min_safe_time < *slot->record_id_commit_time) {
+        cdc::CDCStateTableEntry slot_entry(kCDCSDKSlotEntryTabletId, target_id);
+        slot_entry.record_id_commit_time = min_safe_time;
+        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({slot_entry}));
+      }
+    }
+
+    for (const auto& table_id : to_transfer) {
+      auto table = VERIFY_RESULT(FindTableById(table_id));
+      if (table->LockForRead()->started_hiding_or_deleting()) {
+        return STATUS_FORMAT(NotFound, "Table $0 was dropped during the transfer", table_id);
+      }
+      std::set<TabletId> now_active;
+      for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+        now_active.insert(tablet->id());
+      }
+      if (now_active != active_tablets[table_id]) {
+        return STATUS_FORMAT(
+            TryAgain, "Tablets of table $0 changed during the transfer (a split?); retry",
+            table_id);
+      }
+    }
+
+    {
+      // Locked in StreamId order, as DropXReplStreams does, so a concurrent delete of both can't
+      // deadlock with this.
+      const bool target_first = target_id < source_id;
+      auto first_l = (target_first ? target : source)->LockForWrite();
+      auto second_l = (target_first ? source : target)->LockForWrite();
+      auto& l = target_first ? first_l : second_l;
+      auto& source_l = target_first ? second_l : first_l;
+      if (l->is_deleting()) {
+        return STATUS(
+            NotFound, "Target CDC stream is being deleted",
+            MasterError(MasterErrorPB::OBJECT_NOT_FOUND));
+      }
+      std::unordered_set<TableId> present(l->table_id().begin(), l->table_id().end());
+      for (const auto& table_id : l->unqualified_table_id()) {
+        if (all_tablets.contains(table_id)) {
+          return STATUS_FORMAT(
+              InvalidArgument, "Table $0 was removed from stream $1 during the transfer", table_id,
+              target_id);
+        }
+      }
+      for (const auto& table_id : to_transfer) {
+        if (present.insert(table_id).second) {
+          l.mutable_data()->pb.add_table_id(table_id);
+        }
+        if (auto identity = source_tables.replica_identities.find(table_id);
+            identity != source_tables.replica_identities.end()) {
+          l.mutable_data()->pb.mutable_replica_identity_map()->insert(
+              {table_id, identity->second});
+        }
+      }
+      // A removal that started after the tables were read may have deleted the source rows, and
+      // released their retention, before the target's rows were written.
+      std::unordered_set<TableId> source_removed(
+          source_l->unqualified_table_id().begin(), source_l->unqualified_table_id().end());
+      std::unordered_set<TableId> source_bound(
+          source_l->table_id().begin(), source_l->table_id().end());
+      for (const auto& table_id : to_transfer) {
+        if (source_removed.contains(table_id) || !source_bound.contains(table_id)) {
+          return STATUS_FORMAT(
+              TryAgain, "Table $0 is being removed from stream $1", table_id, source_id);
+        }
+      }
+      // The source's removal is written with the target, so a master failover can't leave a
+      // table in both streams with no removal pending.
+      for (const auto& table_id : to_transfer) {
+        if (source_removed.insert(table_id).second) {
+          source_l.mutable_data()->pb.add_unqualified_table_id(table_id);
+        }
+      }
+      // A failed write may still have been replicated, so the target's rows must stay.
+      se_cleanup.Cancel();
+      RETURN_ACTION_NOT_OK(
+          sys_catalog_->Upsert(epoch, target, source),
+          "Updating the source and target CDC streams in system catalog");
+      second_l.Commit();
+      first_l.Commit();
+    }
+    {
+      LockGuard lock(mutex_);
+      for (const auto& table_id : to_transfer) {
+        cdcsdk_tables_to_stream_map_[table_id].insert(target_id);
+      }
+    }
+    {
+      LockGuard lock(cdcsdk_unqualified_table_removal_mutex_);
+      for (const auto& table_id : to_transfer) {
+        cdcsdk_unprocessed_unqualified_tables_to_streams_[table_id].insert(source_id);
+      }
+    }
+  }
+  se_cleanup.Cancel();
+
+  // As after an add: a split or drop that landed between the checks and the commit, also on a
+  // re-run of a transfer that already committed.
+  {
+    std::unordered_set<TableId> repair(to_transfer.begin(), to_transfer.end());
+    repair.insert(to_finish.begin(), to_finish.end());
+    for (const auto& table_id : resp->skipped_table_ids()) {
+      repair.insert(table_id);
+    }
+    RETURN_NOT_OK(RepairCDCSDKStreamTablesAfterAdd(target_id, repair));
+  }
+
+  std::unordered_set<TableId> to_remove(to_transfer.begin(), to_transfer.end());
+  to_remove.insert(to_finish.begin(), to_finish.end());
+  if (!to_remove.empty()) {
+    RETURN_NOT_OK(AddTableForRemovalFromCDCSDKStream(to_remove, source));
+  }
+
+  for (const auto& table_id : to_transfer) {
+    resp->add_transferred_table_ids(table_id);
+  }
+  for (const auto& table_id : to_finish) {
+    resp->add_removed_from_source_table_ids(table_id);
+  }
+  LOG_WITH_FUNC(INFO) << "Transferred tables " << AsString(to_remove) << " from CDC stream "
+                      << source_id << " to " << target_id;
   return Status::OK();
 }
 

@@ -4678,6 +4678,54 @@ Status ClusterAdminClient::AddUserTablesToCDCSDKStream(
   return Status::OK();
 }
 
+Status ClusterAdminClient::TransferUserTablesBetweenCDCSDKStreams(
+    const std::string& source_stream_id, const std::string& target_stream_id,
+    const std::vector<std::string>& table_ids, const std::vector<TabletCheckpoint>& checkpoints) {
+  master::TransferTablesBetweenCDCSDKStreamsRequestPB req;
+  master::TransferTablesBetweenCDCSDKStreamsResponsePB resp;
+  req.set_source_stream_id(source_stream_id);
+  req.set_target_stream_id(target_stream_id);
+  for (const auto& table_id : table_ids) {
+    req.add_table_ids(table_id);
+  }
+  for (const auto& checkpoint : checkpoints) {
+    auto* pb = req.add_source_checkpoints();
+    pb->set_tablet_id(checkpoint.tablet_id);
+    pb->set_term(checkpoint.checkpoint.term);
+    pb->set_index(checkpoint.checkpoint.index);
+    if (checkpoint.cdc_sdk_safe_time) {
+      pb->set_cdc_sdk_safe_time(*checkpoint.cdc_sdk_safe_time);
+    }
+  }
+
+  RpcController rpc;
+  rpc.set_timeout(MonoDelta::FromSeconds(std::max(timeout_.ToSeconds(), 300.0)));
+  RETURN_NOT_OK(master_replication_proxy_->TransferTablesBetweenCDCSDKStreams(req, &resp, &rpc));
+
+  if (resp.has_error()) {
+    cout << "Error transferring tables between CDC streams: " << resp.error().status().message()
+         << endl;
+    return StatusFromPB(resp.error().status());
+  }
+
+  for (const auto& table_id : resp.transferred_table_ids()) {
+    cout << "Transferred table: " << table_id << " from stream: " << source_stream_id
+         << " to stream: " << target_stream_id << "\n";
+  }
+  for (const auto& table_id : resp.skipped_table_ids()) {
+    cout << "Table: " << table_id << " already in stream: " << target_stream_id << "\n";
+  }
+  for (const auto& table_id : resp.removed_from_source_table_ids()) {
+    cout << "Table: " << table_id << " already in stream: " << target_stream_id
+         << "; removed from stream: " << source_stream_id << "\n";
+  }
+  for (const auto& tablet_id : resp.ignored_checkpoint_tablet_ids()) {
+    cout << "Ignored checkpoint of tablet: " << tablet_id
+         << ", not an active tablet of the transferred tables\n";
+  }
+  return Status::OK();
+}
+
 Status ClusterAdminClient::ValidateAndSyncCDCStateEntriesForCDCSDKStream(
     const std::string& stream_id) {
   master::ValidateAndSyncCDCStateEntriesForCDCSDKStreamRequestPB req;
