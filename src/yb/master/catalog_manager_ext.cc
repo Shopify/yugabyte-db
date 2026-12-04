@@ -65,6 +65,7 @@
 #include "yb/master/master_snapshot_coordinator.h"
 #include "yb/master/master_util.h"
 #include "yb/master/restore_sys_catalog_state.h"
+#include "yb/master/snapshot_state.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/tablet_split_manager.h"
 #include "yb/master/ts_manager.h"
@@ -150,6 +151,7 @@ DECLARE_string(initial_sys_catalog_snapshot_path);
 DECLARE_bool(cdcsdk_use_dropped_table_list_for_cleanup);
 DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
+DECLARE_bool(snapshot_prune_unused_sys_catalog_fields);
 DECLARE_int32(db_history_retention_pin_max_txn_age_sec);
 DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
 
@@ -221,19 +223,20 @@ Result<TableDescription> TableWithTabletsEntries::DescribeTable(
 
 void TableWithTabletsEntries::AddToBackupEntries(
     const TableId& table_id, RepeatedPtrField<BackupRowEntryPB>& backup_entries) const {
+  const bool prune = FLAGS_snapshot_prune_unused_sys_catalog_fields;
   BackupRowEntryPB* table_backup_entry = backup_entries.Add();
   std::string output;
-  table_entry.AppendToString(&output);
+  SerializeSysTableEntryForSnapshot(table_entry, prune, &output);
   *table_backup_entry->mutable_entry() =
       TableWithTabletsEntries::ToSysRowEntry(table_id, SysRowEntryType::TABLE, std::move(output));
   if (!table_entry.schema().deprecated_pgschema_name().empty()) {
     table_backup_entry->set_pg_schema_name(table_entry.schema().deprecated_pgschema_name());
   }
   for (const auto& [tablet_id, tablet_entry] : tablets_entries) {
-    std::string output;
-    tablet_entry.AppendToString(&output);
+    std::string tablet_output;
+    SerializeSysTabletEntryForSnapshot(tablet_entry, prune, &tablet_output);
     *backup_entries.Add()->mutable_entry() = TableWithTabletsEntries::ToSysRowEntry(
-        tablet_id, SysRowEntryType::TABLET, std::move(output));
+        tablet_id, SysRowEntryType::TABLET, std::move(tablet_output));
   }
 }
 
@@ -361,18 +364,31 @@ Status CatalogManager::AddTableAndTabletEntriesToPB(
     google::protobuf::RepeatedPtrField<SysRowEntry>* out,
     google::protobuf::RepeatedPtrField<SysSnapshotEntryPB::TabletSnapshotPB>* tablet_snapshot_info,
     vector<TabletInfoPtr>* all_tablets) {
+  const bool prune = FLAGS_snapshot_prune_unused_sys_catalog_fields;
   unordered_set<TabletId> added_tablets;
   for (const TableDescription& table : tables) {
     // Add table entry.
     TRACE("Locking table");
-    AddInfoEntryToPB(table.table_info.get(), out);
+    {
+      auto* entry = out->Add();
+      entry->set_id(table.table_info->id());
+      entry->set_type(SysRowEntryType::TABLE);
+      auto l = table.table_info->LockForRead();
+      SerializeSysTableEntryForSnapshot(l->pb, prune, entry->mutable_data());
+    }
 
     // Add tablet entries.
     for (const TabletInfoPtr& tablet : table.tablet_infos) {
       // For colocated tables there could be duplicate tablets, so insert them only once.
       if (added_tablets.insert(tablet->id()).second) {
         TRACE("Locking tablet");
-        auto l = AddInfoEntryToPB(tablet.get(), out);
+        {
+          auto* entry = out->Add();
+          entry->set_id(tablet->id());
+          entry->set_type(SysRowEntryType::TABLET);
+          auto l = tablet->LockForRead();
+          SerializeSysTabletEntryForSnapshot(l->pb, prune, entry->mutable_data());
+        }
 
         if (tablet_snapshot_info) {
           SysSnapshotEntryPB::TabletSnapshotPB* const tablet_info = tablet_snapshot_info->Add();

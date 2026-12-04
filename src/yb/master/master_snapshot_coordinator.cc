@@ -77,8 +77,9 @@ using std::string;
 using namespace std::literals;
 using namespace std::placeholders;
 
-DECLARE_int32(sys_catalog_write_timeout_ms);
 DECLARE_bool(enable_fast_pitr);
+DECLARE_bool(snapshot_prune_entries_on_delete);
+DECLARE_int32(sys_catalog_write_timeout_ms);
 
 DEFINE_NON_RUNTIME_uint64(snapshot_coordinator_poll_interval_ms, 5000,
                           "Poll interval for snapshot coordinator in milliseconds.");
@@ -608,7 +609,7 @@ class MasterSnapshotCoordinator::Impl {
 
     docdb::KeyValueWriteBatchPB write_batch;
     TabletSnapshotOperations operations;
-    bool delete_sys_catalog_snapshot;
+    bool delete_sys_catalog_snapshot = false;
     {
       std::lock_guard lock(mutex_);
       SnapshotState& snapshot = VERIFY_RESULT(FindSnapshot(snapshot_id));
@@ -617,6 +618,8 @@ class MasterSnapshotCoordinator::Impl {
       }
       snapshot.SetInitialTabletsState(SysSnapshotEntryPB::DELETING);
       RemoveNamespaceFromRetainedSet(snapshot);
+      // Keep DeleteReplicated deterministic across replicas regardless of per-node flag state;
+      // delete-entry pruning happens only in the leader-generated completion WRITE_OP below.
       RETURN_NOT_OK(snapshot.StoreToWriteBatch(&write_batch));
       if (leader_term >= 0) {
         snapshot.PrepareOperations(&operations);
@@ -1439,6 +1442,7 @@ class MasterSnapshotCoordinator::Impl {
     if (it == map->end()) {
       it = map->emplace(std::move(new_entry)).first;
     } else if ((**it).ShouldUpdate(*new_entry)) {
+      PreserveTransientState(**it, new_entry.get());
       map->replace(it, std::move(new_entry));
     } else {
       VLOG_WITH_FUNC(1) << "Ignore because of version check, existing: " << (**it).ToString()
@@ -1447,6 +1451,12 @@ class MasterSnapshotCoordinator::Impl {
 
     PostLoadEntry(**it);
     return Status::OK();
+  }
+
+  void PreserveTransientState(const RestorationState&, RestorationState*) {}
+  void PreserveTransientState(const SnapshotScheduleState&, SnapshotScheduleState*) {}
+  void PreserveTransientState(const SnapshotState& existing, SnapshotState* replacement) {
+    replacement->CopyTransientStateFrom(existing);
   }
 
   void PostLoadEntry(const RestorationState&) {}
@@ -1636,7 +1646,7 @@ class MasterSnapshotCoordinator::Impl {
           // workflow.
           LOG(INFO) << "Snapshot " << p->id() << " has expired. Trying to delete it.";
           TryDeleteSnapshot(p.get(), &schedules_data);
-        } else {
+        } else if (!PREDICT_FALSE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests)) {
           p->PrepareOperations(&operations);
         }
       }
@@ -2064,8 +2074,11 @@ class MasterSnapshotCoordinator::Impl {
       UpdateSchedule(*snapshot);
     }
 
+    const bool prune_non_namespace_entries =
+        FLAGS_snapshot_prune_entries_on_delete &&
+        snapshot->initial_state() == SysSnapshotEntryPB::DELETING;
     docdb::KeyValueWriteBatchPB write_batch;
-    auto status = snapshot->StoreToWriteBatch(&write_batch);
+    auto status = snapshot->StoreCompletionToWriteBatch(&write_batch, prune_non_namespace_entries);
     if (!status.ok()) {
       LOG(DFATAL) << "Failed to prepare write batch for snapshot: " << status;
       return;
