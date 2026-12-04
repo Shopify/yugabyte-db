@@ -470,6 +470,36 @@ TEST_F(PgLocalTxnStoreTest, ObsoleteFilesAreDeletedInBatches) {
   ASSERT_LE(searches.load() * 4, jobs.load());
 }
 
+// A store written with a write-ahead log is reopened without one, and with one again, and keeps
+// its rows each time: the log a logged run left behind is replayed, not dropped.
+TEST_F(PgLocalTxnStoreTest, SwitchingTheWriteAheadLogKeepsRows) {
+  const auto add = [this](int64_t first, int64_t last) -> Status {
+    for (int64_t i = first; i <= last; ++i) {
+      const auto txn = VERIFY_RESULT(store_->Begin());
+      RETURN_NOT_OK(Write(txn, i, i));
+      RETURN_NOT_OK(store_->Commit(txn));
+    }
+    return Status::OK();
+  };
+  const auto count = [this]() -> Result<size_t> {
+    const auto txn = VERIFY_RESULT(store_->Begin());
+    const auto rows = VERIFY_RESULT(Rows(txn));
+    RETURN_NOT_OK(store_->Abort(txn));
+    return rows.size();
+  };
+  ASSERT_OK(add(1, 100));
+  int64_t rows = 100;
+  for (const bool logged : {false, true, false}) {
+    store_.reset();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_wal) = logged;
+    store_ = ASSERT_RESULT(PgLocalTxnStore::Open(path_));
+    ASSERT_EQ(ASSERT_RESULT(count()), rows);
+    ASSERT_OK(add(rows + 1, rows + 100));
+    rows += 100;
+    ASSERT_EQ(ASSERT_RESULT(count()), rows);
+  }
+}
+
 TEST_F(PgLocalTxnStoreTest, StatementLimitsAndPaging) {
   const auto txn = ASSERT_RESULT(store_->Begin());
   for (int64_t i = 1; i <= 8; ++i) ASSERT_OK(Write(txn, i, i));

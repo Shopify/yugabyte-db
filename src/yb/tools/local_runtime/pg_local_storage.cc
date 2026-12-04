@@ -38,10 +38,11 @@ DEFINE_NON_RUNTIME_uint64(local_runtime_max_wal_bytes, 256ULL * 1024 * 1024,
     "WAL size past which families holding data in the oldest log are flushed so it can be "
     "deleted. 0 never forces a flush and leaves table and catalog rows uncompacted.");
 DEFINE_NON_RUNTIME_bool(local_runtime_wal, true,
-    "Keep a write-ahead log. Without one, a write or commit reaches only the memtables, and "
-    "disk when they flush or the runtime stops cleanly: nothing is logged or synced, and no "
-    "flush is forced to bound a log. A data directory whose runtime was killed is refused "
-    "afterwards. For data that is discarded with the process, as in a test run.");
+    "Log writes ahead. Without this, a write or commit reaches only the memtables, and disk "
+    "when they flush or the runtime stops cleanly: nothing is logged or synced, and no flush "
+    "is forced to bound a log. A log that an earlier run left is still replayed at start, so "
+    "a data directory can be served either way. One whose runtime was killed while it did not "
+    "log is refused afterwards. For data that is discarded with the process, as in a test run.");
 DEFINE_NON_RUNTIME_uint64(local_runtime_obsolete_file_purge_ms, 250,
     "How long after a flush or compaction its obsolete files are looked for and deleted. One "
     "search then covers every job that finished in that time, and the WAL can pass "
@@ -232,7 +233,10 @@ Status PgLocalStorage::Initialize(const std::string& directory, const std::strin
   const auto max_wal_bytes = FLAGS_local_runtime_max_wal_bytes;
   churn_options_ = regular_options_;
   for (auto* options : {&regular_options_, &intents_options_, &churn_options_}) {
-    options->disable_wal = !FLAGS_local_runtime_wal;
+    // Always false, also when writes skip the log (--local_runtime_wal=false): with it set,
+    // RocksDB deletes the logs it finds at open unread, and a store that ran with a log keeps
+    // most of its data only there.
+    options->disable_wal = false;
     // Rolling writes a snapshot of every family, thousands here, so a small limit would roll on
     // nearly every flush once the snapshot itself exceeds it.
     options->max_manifest_file_size = 128ULL * 1024 * 1024;
@@ -378,9 +382,11 @@ Status PgLocalStorage::Write(rocksdb::WriteBatch* batch, bool sync, HybridTime c
       metadata(), MetadataKey("committed"),
       std::to_string((commit_time.is_valid() ? commit_time : committed_).ToUint64()));
   rocksdb::WriteOptions options;
-  options.sync = sync;
+  // An unlogged write is in the memtables only, which RocksDB flushes when the store closes.
+  options.disableWAL = !FLAGS_local_runtime_wal;
+  options.sync = sync && !options.disableWAL;
   ++writes_;
-  if (sync) ++synced_writes_;
+  if (options.sync) ++synced_writes_;
   failure_ = db_->Write(options, batch);
   RETURN_NOT_OK(Status(failure_));
   if (commit_time.is_valid()) committed_ = commit_time;

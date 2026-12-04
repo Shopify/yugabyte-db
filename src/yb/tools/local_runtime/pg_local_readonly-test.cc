@@ -69,6 +69,7 @@
 DECLARE_int32(ysql_num_shards_per_tserver);
 DECLARE_bool(local_runtime_shared_memory);
 DECLARE_bool(local_runtime_wait_on_conflict);
+DECLARE_bool(local_runtime_wal);
 DECLARE_uint64(local_runtime_max_write_batch_bytes);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_string(ysql_sequence_cache_method);
@@ -2678,6 +2679,41 @@ TEST_F(ReadonlyPgServerTest, ReadsOpenProvisionalRecordsOnlyAfterOwnWrites) {
   ASSERT_OK(c.Execute("COMMIT"));
   ASSERT_EQ(read(c, "SELECT v FROM own_a WHERE k=1"), -100);
   ASSERT_EQ(read(other, "SELECT v FROM own_a WHERE k=1"), -100);
+}
+
+// A data directory written with a write-ahead log is served without one, and with one again, with
+// its catalog and rows intact, including what each run added.
+TEST_F(ReadonlyPgServerTest, WriteAheadLogCanBeSwitchedBetweenRuns) {
+  const auto path = GetTestPath("wal-switch");
+  const auto port = AllocateFreePort();
+  auto server = ASSERT_RESULT(
+      ReadonlyPgServer::Start(path, Snapshot(), port, CatalogMode::kSerializedTransactions));
+  {
+    auto c = ASSERT_RESULT(Connect(*server));
+    ASSERT_OK(c.Execute("CREATE TABLE run0(k bigint PRIMARY KEY,v bigint NOT NULL)"));
+    ASSERT_OK(c.Execute("CREATE UNIQUE INDEX run0_v ON run0(v)"));
+    ASSERT_OK(c.Execute("INSERT INTO run0 SELECT g, g * 10 FROM generate_series(1, 100) g"));
+  }
+  int run = 0;
+  for (const bool logged : {false, true, false}) {
+    server.reset();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_runtime_wal) = logged;
+    server = ASSERT_RESULT(
+        ReadonlyPgServer::Start(path, Snapshot(), port, CatalogMode::kSerializedTransactions));
+    auto c = ASSERT_RESULT(Connect(*server));
+    // Everything the earlier runs created and wrote.
+    for (int earlier = 0; earlier <= run; ++earlier) {
+      ASSERT_EQ(
+          ASSERT_RESULT(c.FetchRow<int64_t>(Format("SELECT count(*) FROM run$0", earlier))), 100);
+      ASSERT_EQ(
+          ASSERT_RESULT(c.FetchRow<int64_t>(Format("SELECT k FROM run$0 WHERE v=70", earlier))), 7);
+    }
+    ++run;
+    ASSERT_OK(c.ExecuteFormat("CREATE TABLE run$0(k bigint PRIMARY KEY,v bigint NOT NULL)", run));
+    ASSERT_OK(c.ExecuteFormat("CREATE UNIQUE INDEX run$0_v ON run$0(v)", run));
+    ASSERT_OK(c.ExecuteFormat(
+        "INSERT INTO run$0 SELECT g, g * 10 FROM generate_series(1, 100) g", run));
+  }
 }
 
 TEST_F(ReadonlyPgServerTest, SchemaLifecycle) {
