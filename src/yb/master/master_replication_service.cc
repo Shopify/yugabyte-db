@@ -53,6 +53,7 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
     (CleanupStaleCDCStreams)
     (RemoveTablesFromCDCSDKStream)
     (AddTablesToCDCSDKStream)
+    (TransferTablesBetweenCDCSDKStreams)
     (PrepareReplicationSlotsForTransactionalDDL)
     (SetReplicationSlotCatalogBarrier)
     (PauseReplicationSlot)

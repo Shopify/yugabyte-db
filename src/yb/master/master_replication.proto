@@ -1080,6 +1080,45 @@ message AddTablesToCDCSDKStreamResponsePB {
   optional fixed64 add_time = 4;
 }
 
+// Moves existing user tables from one gRPC CDCSDK stream to another, handing each tablet over at
+// the source's checkpoint: the target gets the source's cdc_state rows (checkpoint, safe time),
+// then the tables, and the source loses them. Both streams must have dynamic table addition
+// disabled, and the target must have been created with NOEXPORT_SNAPSHOT. The caller stops the
+// source's connector from reading the tables first, and adds them to the target's connector after.
+// A move is one-way: the source records the tables as removed, so they can't be added or
+// transferred back to it.
+message TransferTablesBetweenCDCSDKStreamsRequestPB {
+  message TabletCheckpointPB {
+    optional bytes tablet_id = 1;
+    optional int64 term = 2;
+    optional int64 index = 3;
+    optional fixed64 cdc_sdk_safe_time = 4;
+  }
+  optional string source_stream_id = 1;
+  optional string target_stream_id = 2;
+  repeated string table_ids = 3;
+  // Positions the source's connector has delivered past its last explicit checkpoint, e.g. from its
+  // committed offsets. The caller vouches for them: the target skips every commit at or before a
+  // position's safe time. Each needs an op id, and one past the tablet's latest log entry is
+  // refused. A position replaces the stored checkpoint when its op id is not behind it; the safe
+  // time is then the later of the two. Positions of tablets the transfer doesn't copy (split
+  // parents, tables already in the target) are ignored.
+  repeated TabletCheckpointPB source_checkpoints = 4;
+}
+
+message TransferTablesBetweenCDCSDKStreamsResponsePB {
+  optional MasterErrorPB error = 1;
+  repeated string transferred_table_ids = 2;
+  // Tables already in the target stream and not in the source stream.
+  repeated string skipped_table_ids = 3;
+  // Tables already in the target stream that were also still in the source stream: removed from
+  // the source with no handover (a transfer that stopped after committing the target, or a table
+  // added to the target separately).
+  repeated string removed_from_source_table_ids = 4;
+  // Tablets of source_checkpoints that aren't tablets of the transferred tables.
+  repeated bytes ignored_checkpoint_tablet_ids = 5;
+}
+
 service MasterReplication {
   option (yb.rpc.custom_service_name) = "yb.master.MasterService";
 
@@ -1237,6 +1276,8 @@ service MasterReplication {
       returns (RemoveTablesFromCDCSDKStreamResponsePB);
   rpc AddTablesToCDCSDKStream (AddTablesToCDCSDKStreamRequestPB)
       returns (AddTablesToCDCSDKStreamResponsePB);
+  rpc TransferTablesBetweenCDCSDKStreams (TransferTablesBetweenCDCSDKStreamsRequestPB)
+      returns (TransferTablesBetweenCDCSDKStreamsResponsePB);
 
   rpc AlterPublicationAddTables(AlterPublicationAddTablesRequestPB)
       returns (AlterPublicationAddTablesResponsePB);

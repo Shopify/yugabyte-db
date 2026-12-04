@@ -56,6 +56,8 @@
 #include "yb/util/tostring.h"
 
 DECLARE_bool(cdcsdk_enable_add_tables_to_stream);
+DECLARE_bool(cdcsdk_enable_transfer_tables_between_streams);
+DECLARE_uint64(cdc_intent_retention_ms);
 DECLARE_bool(enable_quiescent_tablets);
 DECLARE_int32(quiescent_tablet_idle_sec);
 DECLARE_bool(skip_prefix_locks);
@@ -15673,6 +15675,357 @@ TEST_F(CDCSDKYsqlTest, TestAddUserTablesToStreamRejects) {
           info.table_info().begin(), info.table_info().end(),
           [&](const auto& t) { return t.table_id() == table_2.table_id(); }),
       1);
+}
+
+class CDCSDKTransferTablesTest : public CDCSDKYsqlTest {
+ protected:
+  void SetUpTables() {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_tables_disable_option) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_transfer_tables_between_streams) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_add_tables_to_stream) = true;
+    ASSERT_OK(SetUpWithParams(1, 1, /* colocated */ false));
+    for (const auto* suffix : {"_0", "_1", "_2"}) {
+      tables_.push_back(ASSERT_RESULT(CreateTable(
+          &test_cluster_, test_namespace_name, kTableName,
+          /* num_tablets */ 1, /* add_primary_key */ true, /* colocated */ false,
+          /* table_oid */ 0, /* enum_value */ false, /* enum_suffix */ suffix)));
+    }
+    ASSERT_OK(test_client()->GetTablets(
+        tables_[1], 0, &tablets_1_, /* partition_list_version */ nullptr));
+    // The target first: a target created after the handover position would skip what's between.
+    target_ = ASSERT_RESULT(CreateConsistentSnapshotStream(
+        CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+        test_namespace_name, {tables_[2].table_id()}));
+    source_ = ASSERT_RESULT(CreateConsistentSnapshotStream(
+        CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+        test_namespace_name, {tables_[0].table_id(), tables_[1].table_id()}));
+    conn_ = std::make_unique<pgwrapper::PGConn>(
+        ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name)));
+  }
+
+  Status Insert(int from, int to) {
+    for (int i = from; i < to; ++i) {
+      RETURN_NOT_OK(
+          conn_->ExecuteFormat("INSERT INTO $0 VALUES ($1, $1)", tables_[1].table_name(), i));
+    }
+    return Status::OK();
+  }
+
+  Result<CDCSDKCheckpointPB> ConsumeAndCommit(bool commit) {
+    auto start = VERIFY_RESULT(GetCDCCheckpoint(source_, tablets_1_));
+    CDCSDKCheckpointPB cp;
+    cp.set_term(start[0].term);
+    cp.set_index(start[0].index);
+    auto resp = VERIFY_RESULT(GetChangesFromCDC(source_, tablets_1_, &cp));
+    auto read = resp.cdc_sdk_checkpoint();
+    if (commit) {
+      RETURN_NOT_OK(GetChangesFromCDCWithExplictCheckpoint(source_, tablets_1_, &read, &read));
+    }
+    return read;
+  }
+
+  Status Transfer(
+      const xrepl::StreamId& from, const xrepl::StreamId& to, const std::string& checkpoints = "") {
+    std::vector<std::string> args = {from.ToString(), to.ToString(), tables_[1].table_id()};
+    if (!checkpoints.empty()) {
+      args.push_back(checkpoints);
+    }
+    return ExecuteYBAdminCommand("transfer_user_tables_between_change_data_streams", args);
+  }
+
+  Result<std::vector<int>> TargetKeysFrom(const OpId& checkpoint) {
+    CDCSDKCheckpointPB cp;
+    cp.set_term(checkpoint.term);
+    cp.set_index(checkpoint.index);
+    auto resp = VERIFY_RESULT(GetChangesFromCDC(target_, tablets_1_, &cp));
+    std::vector<int> keys;
+    for (const auto& record : resp.cdc_sdk_proto_records()) {
+      if (record.row_message().op() == RowMessage::INSERT) {
+        keys.push_back(record.row_message().new_tuple(0).datum_int32());
+      }
+    }
+    return keys;
+  }
+
+  std::vector<YBTableName> tables_;
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets_1_;
+  xrepl::StreamId source_ = xrepl::StreamId::Nil();
+  xrepl::StreamId target_ = xrepl::StreamId::Nil();
+  std::unique_ptr<pgwrapper::PGConn> conn_;
+};
+
+TEST_F(CDCSDKTransferTablesTest, TestTransferResumesAtSourceCheckpoint) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 10));
+  ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  auto committed = ASSERT_RESULT(GetCDCCheckpoint(source_, tablets_1_))[0];
+  ASSERT_OK(Insert(10, 20));
+
+  // Holds the source's background removal, so the re-run below finds the table in both streams.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_table_processing_limit_per_run) = 0;
+  ASSERT_OK(Transfer(source_, target_));
+  auto rerun = ASSERT_RESULT(ExecuteYBAdminCommand(
+      test_cluster_.mini_cluster_->GetMasterAddresses(),
+      "transfer_user_tables_between_change_data_streams",
+      {source_.ToString(), target_.ToString(), tables_[1].table_id(),
+       tablets_1_[0].tablet_id() + ":1.1"}));
+  ASSERT_STR_CONTAINS(rerun, "removed from stream");
+  ASSERT_STR_CONTAINS(rerun, "Ignored checkpoint of tablet: " + tablets_1_[0].tablet_id());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_table_processing_limit_per_run) = 2;
+
+  VerifyTablesInStreamMetadata(
+      target_, {tables_[1].table_id(), tables_[2].table_id()}, "table_1 moved to the target");
+  VerifyTablesInStreamMetadata(
+      source_, {tables_[0].table_id()}, "table_1 left the source",
+      std::unordered_set<std::string>{tables_[1].table_id()});
+  ASSERT_EQ(ASSERT_RESULT(GetCDCCheckpoint(target_, tablets_1_))[0], committed);
+
+  auto keys = ASSERT_RESULT(TargetKeysFrom(committed));
+  ASSERT_EQ(keys.size(), 10);
+  for (int key : keys) {
+    ASSERT_GE(key, 10);
+  }
+
+  ASSERT_OK(Transfer(source_, target_));
+  auto back = Transfer(target_, source_);
+  ASSERT_NOK(back);
+  ASSERT_STR_CONTAINS(back.ToString(), "can't be added back");
+}
+
+TEST_F(CDCSDKTransferTablesTest, TestTransferIgnoresEarlierSourceCheckpoint) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 5));
+  auto early = ASSERT_RESULT(ConsumeAndCommit(/* commit */ false));
+  ASSERT_OK(Insert(5, 10));
+  ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  auto committed = ASSERT_RESULT(GetCDCCheckpoint(source_, tablets_1_))[0];
+  ASSERT_LT(early.index(), committed.index);
+
+  ASSERT_OK(Transfer(
+      source_, target_,
+      Format("$0:$1.$2", tablets_1_[0].tablet_id(), early.term(), early.index())));
+  ASSERT_EQ(ASSERT_RESULT(GetCDCCheckpoint(target_, tablets_1_))[0], committed);
+}
+
+TEST_F(CDCSDKTransferTablesTest, TestTransferTakesLaterSourceCheckpoint) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 10));
+  ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  auto committed = ASSERT_RESULT(GetCDCCheckpoint(source_, tablets_1_))[0];
+  ASSERT_OK(Insert(10, 20));
+  auto delivered = ASSERT_RESULT(ConsumeAndCommit(/* commit */ false));
+  ASSERT_GT(delivered.index(), committed.index);
+  ASSERT_OK(Insert(20, 25));
+
+  const auto tablet_id = tablets_1_[0].tablet_id();
+  const std::string unknown_tablet = "0123456789abcdef0123456789abcdef";
+  auto out = ASSERT_RESULT(ExecuteYBAdminCommand(
+      test_cluster_.mini_cluster_->GetMasterAddresses(),
+      "transfer_user_tables_between_change_data_streams",
+      {source_.ToString(), target_.ToString(), tables_[1].table_id(),
+       Format("$0:$1.$2:$3,$4:1.5", tablet_id, delivered.term(), delivered.index(),
+              delivered.snapshot_time(), unknown_tablet)}));
+  ASSERT_STR_CONTAINS(out, "Ignored checkpoint of tablet: " + unknown_tablet);
+
+  auto start = ASSERT_RESULT(GetCDCCheckpoint(target_, tablets_1_))[0];
+  ASSERT_EQ(start, OpId(delivered.term(), delivered.index()));
+  auto keys = ASSERT_RESULT(TargetKeysFrom(start));
+  ASSERT_EQ(keys.size(), 5);
+  for (int key : keys) {
+    ASSERT_GE(key, 20);
+  }
+}
+
+// GetChanges on a stream skips commits before the stream's creation, so handing a tablet over at
+// an earlier position would lose them.
+TEST_F(CDCSDKTransferTablesTest, TestTransferRefusesTargetNewerThanHandover) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 10));
+  auto newer = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {tables_[2].table_id()}));
+  auto refused = Transfer(source_, newer);
+  ASSERT_NOK(refused);
+  ASSERT_STR_CONTAINS(refused.ToString(), "before stream");
+
+  // Once the source has delivered past the new stream's creation, the handover is safe: a poll
+  // that finds nothing new reports the tablet's safe time.
+  auto delivered = ASSERT_RESULT(ConsumeAndCommit(/* commit */ false));
+  auto idle = ASSERT_RESULT(GetChangesFromCDC(source_, tablets_1_, &delivered));
+  const uint64_t safe_time = idle.safe_hybrid_time();
+  ASSERT_OK(Transfer(
+      source_, newer,
+      Format("$0:$1.$2:$3", tablets_1_[0].tablet_id(), delivered.term(), delivered.index(),
+             safe_time)));
+  ASSERT_OK(Insert(10, 13));
+  CDCSDKCheckpointPB cp;
+  auto start = ASSERT_RESULT(GetCDCCheckpoint(newer, tablets_1_))[0];
+  cp.set_term(start.term);
+  cp.set_index(start.index);
+  auto resp = ASSERT_RESULT(GetChangesFromCDC(newer, tablets_1_, &cp));
+  std::vector<int> keys;
+  for (const auto& record : resp.cdc_sdk_proto_records()) {
+    if (record.row_message().op() == RowMessage::INSERT) {
+      keys.push_back(record.row_message().new_tuple(0).datum_int32());
+    }
+  }
+  ASSERT_EQ(keys, (std::vector<int>{10, 11, 12}));
+}
+
+// A table added to the target separately starts there at its add, after the source's position.
+TEST_F(CDCSDKTransferTablesTest, TestTransferRefusesTableAddedToTargetSeparately) {
+  SetUpTables();
+  ASSERT_OK(ExecuteYBAdminCommand(
+      "add_user_tables_to_change_data_stream", {target_.ToString(), tables_[1].table_id()}));
+  auto status = Transfer(source_, target_);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "wasn't transferred");
+  VerifyTablesInStreamMetadata(
+      source_, {tables_[0].table_id(), tables_[1].table_id()}, "The source keeps table_1");
+}
+
+// On an idle tablet the connector's position keeps the stored index while its safe time moves on.
+TEST_F(CDCSDKTransferTablesTest, TestTransferTakesSameIndexWithLaterSafeTime) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 5));
+  auto committed = ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  auto newer = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {tables_[2].table_id()}));
+  auto idle = ASSERT_RESULT(GetChangesFromCDC(source_, tablets_1_, &committed));
+  const auto stored = ASSERT_RESULT(GetCDCCheckpoint(source_, tablets_1_))[0];
+  ASSERT_OK(Transfer(
+      source_, newer,
+      Format("$0:$1.$2:$3", tablets_1_[0].tablet_id(), stored.term, stored.index,
+             idle.safe_hybrid_time())));
+}
+
+TEST_F(CDCSDKTransferTablesTest, TestTransferCopiesSplitTablets) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 100));
+  ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  ASSERT_OK(WaitForFlushTables(
+      {tables_[1].table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
+      /* is_compaction = */ false));
+  const auto parent_id = tablets_1_[0].tablet_id();
+  ASSERT_OK(SplitTablet(parent_id, &test_cluster_));
+  std::vector<TabletId> children;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        google::protobuf::RepeatedPtrField<master::TabletLocationsPB> now;
+        RETURN_NOT_OK(
+            test_client()->GetTablets(tables_[1], 0, &now, /* partition_list_version */ nullptr));
+        children.clear();
+        for (const auto& tablet : now) {
+          if (tablet.tablet_id() != parent_id) {
+            children.push_back(tablet.tablet_id());
+          }
+        }
+        return children.size() == 2;
+      },
+      MonoDelta::FromSeconds(60), "Waiting for the split"));
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  for (const auto& child : children) {
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          return VERIFY_RESULT(cdc_state_table.TryFetchEntry({child, source_})).has_value();
+        },
+        MonoDelta::FromSeconds(30), "Waiting for the split's child rows"));
+  }
+
+  ASSERT_OK(Transfer(source_, target_));
+
+  for (const auto& tablet_id : {parent_id, children[0], children[1]}) {
+    auto source_row = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+        {tablet_id, source_}, CDCStateTableEntrySelector().IncludeCheckpoint()));
+    auto target_row = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+        {tablet_id, target_}, CDCStateTableEntrySelector().IncludeCheckpoint()));
+    ASSERT_TRUE(target_row.has_value()) << tablet_id;
+    if (source_row) {
+      ASSERT_EQ(*target_row->checkpoint, *source_row->checkpoint) << tablet_id;
+    }
+  }
+  auto polled = ASSERT_RESULT(GetTabletListToPollForCDC(target_, tables_[1].table_id()));
+  ASSERT_GT(polled.tablet_checkpoint_pairs_size(), 0);
+}
+
+TEST_F(CDCSDKTransferTablesTest, TestTransferRefusesExpiredSourceRows) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 5));
+  ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_cleanup_of_expired_table_entries) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_intent_retention_ms) = 1000;
+  SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+  auto status = Transfer(source_, target_);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "expired");
+  VerifyTablesInStreamMetadata(target_, {tables_[2].table_id()}, "Nothing moved to the target");
+}
+
+// A lower term with a higher index isn't a later position, so the stored checkpoint stays.
+TEST_F(CDCSDKTransferTablesTest, TestTransferIgnoresSourceCheckpointOfEarlierTerm) {
+  SetUpTables();
+  ASSERT_OK(Insert(0, 10));
+  ASSERT_RESULT(ConsumeAndCommit(/* commit */ true));
+  auto committed = ASSERT_RESULT(GetCDCCheckpoint(source_, tablets_1_))[0];
+  ASSERT_GT(committed.term, 0);
+  ASSERT_OK(Insert(10, 20));
+  ASSERT_OK(Transfer(
+      source_, target_,
+      Format("$0:$1.$2", tablets_1_[0].tablet_id(), committed.term - 1, committed.index + 1)));
+  ASSERT_EQ(ASSERT_RESULT(GetCDCCheckpoint(target_, tablets_1_))[0], committed);
+}
+
+// The background removal may delete the source rows while they're copied.
+TEST_F(CDCSDKTransferTablesTest, TestTransferWaitsForPendingRemoval) {
+  SetUpTables();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_table_processing_limit_per_run) = 0;
+  ASSERT_OK(RemoveUserTableFromCDCSDKStream(source_, tables_[1].table_id()));
+  auto status = Transfer(source_, target_);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "is being removed");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_table_processing_limit_per_run) = 2;
+}
+
+TEST_F(CDCSDKTransferTablesTest, TestTransferRejects) {
+  SetUpTables();
+  auto assert_rejected = [](const Status& status, const std::string& reason) {
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), reason);
+  };
+  assert_rejected(Transfer(source_, source_), "must differ");
+  // Already where the call would put it: a no-op, as for a re-run.
+  ASSERT_OK(Transfer(target_, source_));
+
+  auto other = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {tables_[2].table_id()}));
+  assert_rejected(Transfer(target_, other), "is not in stream");
+
+  auto dynamic_stream = ASSERT_RESULT(CreateConsistentSnapshotStream());
+  assert_rejected(Transfer(source_, dynamic_stream), "DYNAMIC_TABLES_DISABLED");
+
+  auto export_stream = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::EXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      test_namespace_name, {tables_[2].table_id()}));
+  assert_rejected(Transfer(source_, export_stream), "NOEXPORT_SNAPSHOT");
+  assert_rejected(
+      ExecuteYBAdminCommand(
+          "transfer_user_tables_between_change_data_streams",
+          {source_.ToString(), target_.ToString(), tables_[1].table_id() + ","}),
+      "Empty table id");
+  assert_rejected(
+      Transfer(source_, target_, tablets_1_[0].tablet_id() + ":1000.1"),
+      "past the tablet's latest entry");
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_transfer_tables_between_streams) = false;
+  assert_rejected(Transfer(source_, target_), "cdcsdk_enable_transfer_tables_between_streams");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_transfer_tables_between_streams) = true;
+
+  VerifyTablesInStreamMetadata(
+      source_, {tables_[0].table_id(), tables_[1].table_id()}, "Rejected transfers change nothing");
+  VerifyTablesInStreamMetadata(
+      target_, {tables_[2].table_id()}, "Rejected transfers change nothing");
 }
 
 TEST_F(CDCSDKYsqlTest, TestCreateStreamWithBatchedAlterTables) {

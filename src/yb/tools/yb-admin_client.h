@@ -57,6 +57,7 @@
 #include "yb/util/status.h"
 #include "yb/util/type_traits.h"
 #include "yb/common/entity_ids.h"
+#include "yb/common/opid.h"
 #include "yb/consensus/consensus_types.pb.h"
 #include "yb/common/snapshot.h"
 
@@ -482,6 +483,16 @@ class ClusterAdminClient {
   Status ReleaseReplicationSlot(const std::string& slot_name);
 
   Status RemoveUserTableFromCDCSDKStream(const std::string& stream_id, const std::string& table_id);
+
+  struct TabletCheckpoint {
+    std::string tablet_id;
+    OpId checkpoint;
+    std::optional<uint64_t> cdc_sdk_safe_time;
+  };
+
+  Status TransferUserTablesBetweenCDCSDKStreams(
+      const std::string& source_stream_id, const std::string& target_stream_id,
+      const std::vector<std::string>& table_ids, const std::vector<TabletCheckpoint>& checkpoints);
 
   Status AddUserTablesToCDCSDKStream(
       const std::string& stream_id, const std::vector<std::string>& table_ids);
