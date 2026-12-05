@@ -120,6 +120,18 @@ DEFINE_test_flag(int32, slowdown_backfill_alter_table_rpcs_ms, 0,
 DEFINE_test_flag(int32, slowdown_backfill_job_deletion_ms, 0,
     "Slows down backfill job deletion so that backfill job can be read by test.");
 
+DEFINE_test_flag(bool, fail_backfill_job_deletion_once, false,
+    "Fails the sys-catalog write that publishes the final index permissions and clears the "
+    "backfill job, the last of the backfill completion writes, then resets itself.");
+
+DEFINE_test_flag(bool, fail_backfill_mark_success_once, false,
+    "Fails marking the indexes as successfully backfilled, the first of the backfill completion "
+    "writes, then resets itself.");
+
+DEFINE_test_flag(bool, fail_backfill_tablet_checkpoint_clear_once, false,
+    "Fails the sys-catalog write that clears the tablets' backfill checkpoints, then resets "
+    "itself.");
+
 DEFINE_test_flag(bool, skip_index_backfill, false,
     "Skips backfilling the data on tservers and leaves the index in inconsistent state.");
 
@@ -242,7 +254,7 @@ Status MultiStageAlterTable::ClearFullyAppliedAndUpdateState(
 Result<bool> MultiStageAlterTable::UpdateIndexPermission(
     CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
     const std::unordered_map<TableId, IndexPermissions>& perm_mapping, const LeaderEpoch& epoch,
-    std::optional<uint32_t> current_version) {
+    std::optional<uint32_t> current_version, bool clear_backfill_jobs) {
   TRACE(__func__);
   DVLOG(3) << __PRETTY_FUNCTION__ << " " << yb::ToString(*indexed_table);
   if (FLAGS_TEST_slowdown_backfill_alter_table_rpcs_ms > 0) {
@@ -329,6 +341,15 @@ Result<bool> MultiStageAlterTable::UpdateIndexPermission(
         SysTablesEntryPB::ALTERING,
         Format("Update index permission version=$0 ts=$1",
                indexed_table_pb.version(), LocalTimeAsString()));
+    if (clear_backfill_jobs) {
+      DCHECK_LE(indexed_table_pb.backfill_jobs_size(), 1)
+          << "For now we only expect to have up to 1 outstanding backfill job.";
+      indexed_table_pb.clear_backfill_jobs();
+      if (PREDICT_FALSE(FLAGS_TEST_fail_backfill_job_deletion_once)) {
+        ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_backfill_job_deletion_once) = false;
+        return STATUS(InternalError, "TEST: could not clear backfilling timestamp.");
+      }
+    }
 
     // Update sys-catalog with the new indexed table info.
     TRACE("Updating indexed table metadata on disk");
@@ -730,6 +751,7 @@ void BackfillTableJob::SetState(MonitoredTaskState new_state) {
     }
   }
 }
+
 
 void BackfillTableJob::MarkDone() {
   completion_timestamp_ = MonoTime::Now();
@@ -1213,9 +1235,30 @@ Status BackfillTable::Done(const Status& s, const std::unordered_set<TableId>& f
     }
     LOG_WITH_PREFIX(INFO) << "Completed backfilling the index table.";
     StopLivenessMonitor();
-    RETURN_NOT_OK_PREPEND(
-        MarkAllIndexesAsSuccess(), "Failed to mark indexes as successfully backfilled.");
-    RETURN_NOT_OK_PREPEND(UpdateIndexPermissionsForIndexes(), "Failed to complete backfill.");
+    const auto completion_status = [this]() -> Status {
+      RETURN_NOT_OK_PREPEND(
+          MarkAllIndexesAsSuccess(), "Failed to mark indexes as successfully backfilled.");
+      RETURN_NOT_OK_PREPEND(UpdateIndexPermissionsForIndexes(), "Failed to complete backfill.");
+      return Status::OK();
+    }();
+    // A YSQL CREATE INDEX waits for this outcome, so roll the build back and report the error
+    // rather than leave the table backfilling. A YCQL index serves reads as soon as its permission
+    // reaches READ_WRITE_AND_DELETE and has no requester waiting, so rolling it back would remove a
+    // working index silently; it keeps the old behavior. The backfill job is cleared in the same
+    // write that publishes the final permission, so once it is gone the build stands and may
+    // already be visible to the requester; nothing is rolled back then.
+    if (!completion_status.ok() &&
+        indexed_table_->GetTableType() == TableType::PGSQL_TABLE_TYPE &&
+        indexed_table_->LockForRead()->pb.backfill_jobs_size() > 0) {
+      state_.store(State::kFailed, std::memory_order_release);
+      LOG_WITH_PREFIX(WARNING) << "Failed to complete the backfill: " << completion_status;
+      RETURN_NOT_OK_PREPEND(
+          MarkIndexesAsFailed(requested_index_ids_, completion_status),
+          "Couldn't mark indexes as failed");
+      RETURN_NOT_OK(CheckIfDone());
+      return completion_status;
+    }
+    RETURN_NOT_OK(completion_status);
   } else {
     VLOG_WITH_PREFIX(1) << "Still backfilling " << tablets_pending_ << " more tablets.";
   }
@@ -1239,6 +1282,10 @@ Status BackfillTable::MarkAllIndexesAsFailed() {
 Status BackfillTable::MarkAllIndexesAsSuccess() {
   const auto index_ids = indexes_to_build();
   RETURN_NOT_OK(master_->xcluster_manager()->MarkIndexBackfillCompleted(index_ids, epoch_));
+  if (PREDICT_FALSE(FLAGS_TEST_fail_backfill_mark_success_once)) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_backfill_mark_success_once) = false;
+    return STATUS(InternalError, "TEST: could not mark indexes as backfilled.");
+  }
   return MarkIndexesAsDesired(index_ids, BackfillJobPB::SUCCESS, Status::OK());
 }
 
@@ -1415,15 +1462,21 @@ Status BackfillTable::UpdateIndexPermissionsForIndexes() {
     }
   }
 
+  RETURN_NOT_OK(ClearCheckpointStateInTablets());
+  if (FLAGS_TEST_slowdown_backfill_job_deletion_ms > 0) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_slowdown_backfill_job_deletion_ms));
+  }
+  // The final permission and the job's removal commit in one write. Once tablets apply the new
+  // schema version, a YSQL CREATE INDEX can observe READ_WRITE_AND_DELETE and mark the index valid,
+  // so the job must not outlive that write: Done() rolls back only while the job remains.
   RETURN_NOT_OK_PREPEND(
       MultiStageAlterTable::UpdateIndexPermission(
           master_->catalog_manager_impl(), indexed_table_, permissions_to_set, epoch_,
-          std::nullopt),
+          std::nullopt, /* clear_backfill_jobs= */ true),
       "Could not update permissions after backfill. "
       "Possible that the master-leader has changed, or the table was deleted.");
   backfill_job_->SetState(
       all_success ? MonitoredTaskState::kComplete : MonitoredTaskState::kFailed);
-  RETURN_NOT_OK(ClearCheckpointStateInTablets());
   indexed_table_->ClearIsBackfilling();
   master_->tablet_split_manager().ReenableSplittingForBackfillingTable(indexed_table_->id());
 
@@ -1445,31 +1498,25 @@ Status BackfillTable::ClearCheckpointStateInTablets() {
       pb.mutable_backfilled_until()->erase(idx);
     }
   }
-  RETURN_NOT_OK_PREPEND(
-      master()->catalog_manager()->sys_catalog()->Upsert(epoch_, tablets),
-      "Could not persist that the table is done backfilling.");
+  Status upsert_status;
+  if (PREDICT_FALSE(FLAGS_TEST_fail_backfill_tablet_checkpoint_clear_once)) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_backfill_tablet_checkpoint_clear_once) = false;
+    upsert_status = STATUS(InternalError, "TEST: could not clear tablet backfill checkpoints.");
+  } else {
+    upsert_status = master()->catalog_manager()->sys_catalog()->Upsert(epoch_, tablets);
+  }
+  if (!upsert_status.ok()) {
+    // Release the tablets' COW write locks: the rollback in Done() calls this function again.
+    for (const auto& tablet : tablets) {
+      tablet->mutable_metadata()->AbortMutation();
+    }
+    return upsert_status.CloneAndPrepend("Could not persist that the table is done backfilling.");
+  }
   for (const auto& tablet : tablets) {
     VLOG(2) << "Done backfilling the table. " << yb::ToString(tablet)
             << " clearing backfilled_until";
     tablet->mutable_metadata()->CommitMutation();
   }
-
-  if (FLAGS_TEST_slowdown_backfill_job_deletion_ms > 0) {
-    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_slowdown_backfill_job_deletion_ms));
-  }
-
-  {
-    auto l = indexed_table_->LockForWrite();
-    DCHECK_LE(l.data().pb.backfill_jobs_size(), 1) << "For now we only expect to have up to 1 "
-                                                       "outstanding backfill job.";
-    l.mutable_data()->pb.clear_backfill_jobs();
-    RETURN_NOT_OK_PREPEND(
-        master_->catalog_manager_impl()->sys_catalog_->Upsert(
-            epoch_, indexed_table_),
-        "Could not clear backfilling timestamp.");
-    l.Commit();
-  }
-  VLOG_WITH_PREFIX(2) << "Cleared backfilling timestamp.";
   return Status::OK();
 }
 

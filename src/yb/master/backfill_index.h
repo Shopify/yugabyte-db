@@ -110,10 +110,11 @@ class MultiStageAlterTable {
   // Updates and persists the IndexPermission corresponding to the index_table_id for
   // the indexed_table's TableInfo.
   // Returns whether any permissions were actually updated (leading to a version being incremented).
+  // With clear_backfill_jobs, the same write also removes the table's backfill job.
   static Result<bool> UpdateIndexPermission(
       CatalogManager* mgr, const scoped_refptr<TableInfo>& indexed_table,
       const std::unordered_map<TableId, IndexPermissions>& perm_mapping, const LeaderEpoch& epoch,
-      std::optional<uint32_t> current_version = std::nullopt);
+      std::optional<uint32_t> current_version = std::nullopt, bool clear_backfill_jobs = false);
 
  private:
   // What ClassifyIndexes found in the indexed table, bucketed by the transition each index is
@@ -364,6 +365,7 @@ class BackfillTableJob : public server::MonitoredTask {
   std::string description() const override;
 
   void SetState(server::MonitoredTaskState new_state);
+
 
   server::MonitoredTaskState AbortAndReturnPrevState(
       const Status& status, bool call_task_finisher) override;
