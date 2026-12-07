@@ -3871,12 +3871,11 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
     if (stream_restart_time == grpc_stream_to_restart_time.end()) {
       LOG(WARNING) << "Slot entry not found for gRPC stream " << stream_id;
     } else if (stream_restart_time->second > safe_time) {
-      // This is an unexpected case. The already existing restart time should not be greater than
-      // the computed cdc_sdk_safe_time.
-      return STATUS_FORMAT(
-          InvalidArgument,
-          "Restart time $0 for gRPC stream $1 is unexpectedly greater than computed safe time $2",
-          stream_restart_time->second, stream_id, safe_time);
+      // A tablet handed over to the stream by a transfer can have an earlier safe time than the
+      // slot's restart time. The slot entry update below lowers the restart time to the minimum.
+      LOG(WARNING) << "Restart time " << stream_restart_time->second << " for gRPC stream "
+                   << stream_id << " is greater than computed safe time " << safe_time
+                   << "; lowering it";
     }
     info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, safe_time);
   }

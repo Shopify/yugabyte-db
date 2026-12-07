@@ -1717,6 +1717,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const xrepl::StreamId& stream_id, const std::unordered_set<TableId>& table_ids)
       EXCLUDES(mutex_);
 
+  Status TransferTablesBetweenCDCSDKStreams(
+      const TransferTablesBetweenCDCSDKStreamsRequestPB* req,
+      TransferTablesBetweenCDCSDKStreamsResponsePB* resp, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch);
+
   Status AddTablesToCDCSDKStream(
       const AddTablesToCDCSDKStreamRequestPB* req, AddTablesToCDCSDKStreamResponsePB* resp,
       rpc::RpcContext* rpc, const LeaderEpoch& epoch);

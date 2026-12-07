@@ -2580,6 +2580,46 @@ Status remove_user_table_from_change_data_stream_action(
   return Status::OK();
 }
 
+const auto transfer_user_tables_between_change_data_streams_args =
+    "<source_stream_id> <target_stream_id> <comma_separated_list_of_table_ids> "
+    "[<comma_separated_list_of_tablet_id:term.index[:cdc_sdk_safe_time]>]";
+Status transfer_user_tables_between_change_data_streams_action(
+    const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
+  if (args.size() != 3 && args.size() != 4) {
+    return ClusterAdminCli::kInvalidArguments;
+  }
+
+  std::vector<std::string> table_ids;
+  boost::split(table_ids, args[2], boost::is_any_of(","));
+  if (std::ranges::any_of(table_ids, [](const auto& id) { return id.empty(); })) {
+    return STATUS(InvalidArgument, "Empty table id in the table id list");
+  }
+  std::vector<ClusterAdminClient::TabletCheckpoint> checkpoints;
+  if (args.size() == 4 && !args[3].empty()) {
+    std::vector<std::string> entries;
+    boost::split(entries, args[3], boost::is_any_of(","));
+    for (const auto& entry : entries) {
+      std::vector<std::string> parts;
+      boost::split(parts, entry, boost::is_any_of(":"));
+      if (parts.size() != 2 && parts.size() != 3) {
+        return ClusterAdminCli::kInvalidArguments;
+      }
+      auto op_id = VERIFY_RESULT(OpId::FromString(parts[1]));
+      ClusterAdminClient::TabletCheckpoint checkpoint{parts[0], op_id, std::nullopt};
+      if (parts.size() == 3) {
+        checkpoint.cdc_sdk_safe_time = VERIFY_RESULT(CheckedStoull(parts[2]));
+      }
+      checkpoints.push_back(std::move(checkpoint));
+    }
+  }
+  string msg = Format(
+      "Failed to transfer tables $0 from CDC stream $1 to $2", args[2], args[0], args[1]);
+  RETURN_NOT_OK_PREPEND(
+      client->TransferUserTablesBetweenCDCSDKStreams(args[0], args[1], table_ids, checkpoints),
+      msg);
+  return Status::OK();
+}
+
 const auto add_user_tables_to_change_data_stream_args =
     "<stream_id> <comma_separated_list_of_table_ids>";
 Status add_user_tables_to_change_data_stream_action(
@@ -3725,6 +3765,7 @@ void ClusterAdminCli::RegisterCommandHandlers() {
   REGISTER_COMMAND(release_replication_slot);
   REGISTER_COMMAND(remove_user_table_from_change_data_stream);
   REGISTER_COMMAND(add_user_tables_to_change_data_stream);
+  REGISTER_COMMAND(transfer_user_tables_between_change_data_streams);
   REGISTER_COMMAND(validate_and_sync_cdc_state_table_entries_on_change_data_stream);
   REGISTER_COMMAND(cleanup_stale_cdc_streams);
   // xCluster Source commands
