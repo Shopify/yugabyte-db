@@ -10,6 +10,9 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <set>
+#include <unordered_set>
+
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_state_table.h"
 
@@ -128,6 +131,10 @@ DEFINE_test_flag(bool, cdcsdk_add_indexes_to_stream, false, "Allows addition of 
 DEFINE_test_flag(int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
     "Delay a publication DDL's master RPC after it adds the tables to the streams, just before it "
     "answers OK.");
+
+DEFINE_RUNTIME_bool(cdcsdk_enable_add_tables_to_stream, false,
+    "Allows adding existing user tables to a table-bound CDCSDK stream with the yb-admin command "
+    "add_user_tables_to_change_data_stream.");
 
 DEPRECATE_FLAG(bool, cdcsdk_enable_cleanup_of_non_eligible_tables_from_stream, "09_2024");
 
@@ -6549,6 +6556,410 @@ Status CatalogManager::RemoveUserTableFromCDCSDKStream(
   return Status::OK();
 }
 
+Status CatalogManager::StartCDCSDKStreamCDCStateChange(const xrepl::StreamId& stream_id) {
+  LockGuard l(cdcsdk_stream_cdc_state_change_mutex_);
+  SCHECK(
+      cdcsdk_streams_with_cdc_state_change_in_progress_.insert(stream_id).second, TryAgain,
+      "An add of tables or a cdc_state sync is in progress on this stream");
+  return Status::OK();
+}
+
+void CatalogManager::EndCDCSDKStreamCDCStateChange(const xrepl::StreamId& stream_id) {
+  LockGuard l(cdcsdk_stream_cdc_state_change_mutex_);
+  cdcsdk_streams_with_cdc_state_change_in_progress_.erase(stream_id);
+}
+
+// A split or a drop that completes between an add's checks and its commit doesn't see the table in
+// the stream yet. Writes the children's cdc_state rows the way the split does, from the parent's
+// row, and handles the drop the way the drop does. Re-running the add repeats this.
+Status CatalogManager::RepairCDCSDKStreamTablesAfterAdd(
+    const xrepl::StreamId& stream_id, const std::unordered_set<TableId>& table_ids) {
+  std::unordered_set<TableId> dropped;
+  std::vector<cdc::CDCStateTableEntry> child_entries;
+  std::unordered_map<TabletId, TableId> child_table;
+  for (const auto& table_id : table_ids) {
+    auto table = GetTableInfo(table_id);
+    if (!table || table->LockForRead()->started_hiding_or_deleting()) {
+      dropped.insert(table_id);
+      continue;
+    }
+    for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+      if (VERIFY_RESULT(cdc_state_table_->TryFetchEntry({tablet->id(), stream_id}))) {
+        continue;
+      }
+      const auto parent_id = tablet->LockForRead()->pb.split_parent_tablet_id();
+      if (parent_id.empty()) {
+        continue;
+      }
+      auto parent = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+          {parent_id, stream_id},
+          cdc::CDCStateTableEntrySelector().IncludeActiveTime().IncludeCDCSDKSafeTime()));
+      if (!parent || !parent->active_time || !parent->cdc_sdk_safe_time) {
+        continue;
+      }
+      cdc::CDCStateTableEntry entry(tablet->id(), stream_id);
+      entry.checkpoint = OpId::Min();
+      entry.active_time = *parent->active_time;
+      entry.cdc_sdk_safe_time = *parent->cdc_sdk_safe_time;
+      child_table[tablet->id()] = table_id;
+      child_entries.push_back(std::move(entry));
+    }
+  }
+  if (!child_entries.empty()) {
+    LOG_WITH_FUNC(INFO) << "Adding cdc_state entries for " << child_entries.size()
+                        << " split tablet(s) of tables added to stream " << stream_id;
+    RETURN_NOT_OK(cdc_state_table_->InsertEntries(child_entries));
+    // A removal of the table that ran meanwhile has deleted its rows already; as after a split,
+    // delete the rows just inserted if the table left the stream.
+    CDCStreamInfoPtr stream;
+    {
+      SharedLock lock(mutex_);
+      stream = FindPtrOrNull(cdc_stream_map_, stream_id);
+    }
+    std::unordered_set<TableId> still_bound;
+    if (stream) {
+      auto l = stream->LockForRead();
+      std::unordered_set<TableId> removed(
+          l->unqualified_table_id().begin(), l->unqualified_table_id().end());
+      for (const auto& table_id : l->table_id()) {
+        if (!removed.contains(table_id)) {
+          still_bound.insert(table_id);
+        }
+      }
+    }
+    std::vector<cdc::CDCStateTableKey> stale;
+    for (const auto& entry : child_entries) {
+      if (!still_bound.contains(child_table[entry.key.tablet_id])) {
+        stale.push_back(entry.key);
+      }
+    }
+    if (!stale.empty()) {
+      RETURN_NOT_OK(cdc_state_table_->DeleteEntries(stale));
+    }
+  }
+  if (!dropped.empty()) {
+    RETURN_NOT_OK(
+        FLAGS_cdcsdk_use_dropped_table_list_for_cleanup
+            ? HandleDroppedTablesForCDCSDKStreams(dropped) : DropCDCSDKStreams(dropped));
+  }
+  return Status::OK();
+}
+
+// The added tables stream from the add time on, with no snapshot. Safe to re-run: tables already in
+// the stream are skipped, apart from the split and drop repair at the end.
+Status CatalogManager::AddTablesToCDCSDKStream(
+    const AddTablesToCDCSDKStreamRequestPB* req, AddTablesToCDCSDKStreamResponsePB* resp,
+    rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
+  LOG(INFO) << "Servicing AddTablesToCDCSDKStream request from " << RequestorString(rpc) << ": "
+            << req->ShortDebugString();
+
+  if (!FLAGS_cdcsdk_enable_add_tables_to_stream) {
+    RETURN_INVALID_REQUEST_STATUS(
+        "Adding tables to a CDC stream is disabled (cdcsdk_enable_add_tables_to_stream)");
+  }
+  if (!req->has_stream_id() || req->table_ids().empty()) {
+    RETURN_INVALID_REQUEST_STATUS("Both a CDC stream ID and at least one table ID are required");
+  }
+
+  auto stream_id = VERIFY_RESULT(xrepl::StreamId::FromString(req->stream_id()));
+  CDCStreamInfoPtr stream;
+  bool is_logical_replication_stream = false;
+  {
+    SharedLock lock(mutex_);
+    stream = FindPtrOrNull(cdc_stream_map_, stream_id);
+    is_logical_replication_stream = stream && IsCdcLogicalReplicationStream(*stream);
+  }
+  RETURN_NOT_OK(ValidateStreamForTableRemoval(stream));
+  if (is_logical_replication_stream || stream->IsCdcsdkYsqlPublicationsBoundStream()) {
+    return STATUS(
+        NotSupported,
+        "Logical replication streams and streams bound to a publication get their tables from the "
+        "publication");
+  }
+  if (!stream->IsDynamicTableAdditionDisabled()) {
+    return STATUS(
+        NotSupported,
+        "Only streams with dynamic table addition disabled (DYNAMIC_TABLES_DISABLED) are "
+        "supported");
+  }
+
+  // Taken before reading the stream's tables, so a concurrent add's commit can't be missed.
+  RETURN_NOT_OK(StartCDCSDKStreamCDCStateChange(stream_id));
+  auto se_done = ScopeExit([this, &stream_id] { EndCDCSDKStreamCDCStateChange(stream_id); });
+
+  NamespaceId ns_id;
+  std::unordered_set<TableId> in_stream, unqualified;
+  bool require_history_cutoff = false;
+  bool noexport_snapshot = false;
+  bool has_record_type = false;
+  bool has_replica_identity_map = false;
+  {
+    auto l = stream->LockForRead();
+    ns_id = l->namespace_id();
+    in_stream.insert(l->table_id().begin(), l->table_id().end());
+    unqualified.insert(l->unqualified_table_id().begin(), l->unqualified_table_id().end());
+    noexport_snapshot = l->pb.has_cdcsdk_stream_metadata() &&
+                        l->pb.cdcsdk_stream_metadata().consistent_snapshot_option() ==
+                            CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT;
+    has_replica_identity_map = !l->pb.replica_identity_map().empty();
+    for (const auto& option : l->pb.options()) {
+      if (option.key() == cdc::kRecordType) {
+        has_record_type = true;
+        require_history_cutoff =
+            option.value() != CDCRecordType_Name(cdc::CDCRecordType::CHANGE) &&
+            option.value() != CDCRecordType_Name(cdc::CDCRecordType::PG_NOTHING);
+      }
+    }
+  }
+  // Streams created through the PG syntax take each table's record type from the replica identity
+  // map instead of the record_type option, so an added table needs an entry there too.
+  const bool use_replica_identity_map =
+      FLAGS_ysql_yb_enable_replica_identity && (!has_record_type || has_replica_identity_map);
+  // An added table has no snapshot, so a stream whose connector may snapshot new tables is refused.
+  if (!noexport_snapshot) {
+    return STATUS(NotSupported, "Only streams created with NOEXPORT_SNAPSHOT are supported");
+  }
+
+  std::vector<TableId> to_add;
+  std::unordered_set<TableId> skipped;
+  std::unordered_map<TableId, std::set<TabletId>> tablets_before;
+  std::unordered_map<TableId, PgReplicaIdentity> replica_identities;
+  for (const auto& table_id : req->table_ids()) {
+    if (in_stream.contains(table_id) && unqualified.contains(table_id)) {
+      return STATUS_FORMAT(
+          TryAgain, "Table $0 is being removed from stream $1", table_id, stream_id);
+    }
+    if (in_stream.contains(table_id)) {
+      if (skipped.insert(table_id).second) {
+        resp->add_skipped_table_ids(table_id);
+      }
+      continue;
+    }
+    if (tablets_before.contains(table_id)) {
+      continue;
+    }
+    if (unqualified.contains(table_id)) {
+      return STATUS_FORMAT(
+          InvalidArgument, "Table $0 was removed from stream $1 and can't be added back", table_id,
+          stream_id);
+    }
+    auto table = VERIFY_RESULT(FindTableById(table_id));
+    {
+      auto l = table->LockForRead();
+      if (l->started_hiding_or_deleting() || !l->visible_to_client()) {
+        return STATUS_FORMAT(NotFound, "Table $0 is being deleted or is hidden", table_id);
+      }
+      if (l->namespace_id() != ns_id) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Table $0 is not in the stream's namespace $1", table_id, ns_id);
+      }
+      if (!IsTableEligibleForCDCSDKStream(
+              table, l, /*check_schema=*/true, stream->IsTablesWithoutPrimaryKeyAllowed(),
+              /*allow_cdc_used_syscatalog_tables=*/false)) {
+        return STATUS_FORMAT(InvalidArgument, "Table $0 can't be part of a CDC stream", table_id);
+      }
+    }
+    if (table->colocated()) {
+      return STATUS_FORMAT(NotSupported, "Table $0 is colocated, which isn't supported", table_id);
+    }
+    if (use_replica_identity_map) {
+      auto identity = VERIFY_RESULT(table->GetSchema()).table_properties().replica_identity();
+      require_history_cutoff |=
+          identity != PgReplicaIdentity::CHANGE && identity != PgReplicaIdentity::NOTHING;
+      replica_identities[table_id] = identity;
+    }
+    auto& tablets = tablets_before[table_id];
+    for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+      tablets.insert(tablet->id());
+    }
+    to_add.push_back(table_id);
+  }
+  if (to_add.empty()) {
+    LOG_WITH_FUNC(INFO) << "Nothing to add to stream " << stream_id;
+    return RepairCDCSDKStreamTablesAfterAdd(stream_id, skipped);
+  }
+  // A barrier task of an earlier failed add can still write its checkpoint when it completes, and
+  // would overwrite this add's.
+  for (const auto& table_id : to_add) {
+    if (VERIFY_RESULT(FindTableById(table_id))->HasTasks(server::MonitoredTaskType::kAlterTable)) {
+      return STATUS_FORMAT(
+          TryAgain, "Table $0 has an AlterTable in progress; retry the add", table_id);
+    }
+  }
+
+  // Rows of tables that don't reach the stream would keep their retention barriers until they
+  // expire, and the expiry would then record the tables as removed from the stream.
+  auto se_cleanup = CancelableScopeExit([this, &tablets_before, &stream_id, &epoch] {
+    // A barrier task still running would write its row again after the delete, so a table's rows
+    // are deleted only once its tasks are done; a table whose task outlives the wait keeps them.
+    const auto wait_deadline = CoarseMonoClock::Now() + 30s;
+    std::vector<cdc::CDCStateTableKey> keys;
+    for (const auto& [table_id, tablets] : tablets_before) {
+      auto table = GetTableInfo(table_id);
+      while (table && table->HasTasks(server::MonitoredTaskType::kAlterTable) &&
+             CoarseMonoClock::Now() < wait_deadline) {
+        SleepFor(MonoDelta::FromMilliseconds(100));
+      }
+      if (table && table->HasTasks(server::MonitoredTaskType::kAlterTable)) {
+        LOG(WARNING) << "Not deleting cdc_state entries of table " << table_id
+                     << " after a failed add to stream " << stream_id
+                     << ": it still has an AlterTable in progress";
+        continue;
+      }
+      // A split during the add gives the children rows too.
+      std::set<TabletId> tablet_ids = tablets;
+      if (table) {
+        auto current = table->GetTabletsIncludeInactive();
+        if (current.ok()) {
+          for (const auto& tablet : *current) {
+            tablet_ids.insert(tablet->id());
+          }
+        }
+      }
+      for (const auto& tablet_id : tablet_ids) {
+        keys.emplace_back(tablet_id, stream_id);
+      }
+    }
+    // Checked after the wait, right before the delete: after a leadership change, a retry on the
+    // new leader may own these rows.
+    if (auto status = IsEpochValid(epoch); !status.ok()) {
+      LOG(WARNING) << "Not deleting cdc_state entries of a failed add to stream " << stream_id
+                   << ": " << status;
+      return;
+    }
+    WARN_NOT_OK(
+        cdc_state_table_->DeleteEntries(keys),
+        Format("Failed to delete cdc_state entries of a failed add to stream $0", stream_id));
+  });
+
+  // Like stream creation's first rows, an invalid checkpoint marks a tablet as not set up yet. The
+  // safe time is the current time rather than 0, since the stream is live and the master takes the
+  // minimum safe time over its rows.
+  {
+    std::vector<cdc::CDCStateTableEntry> initial;
+    const auto now = Clock()->MaxGlobalNow().ToUint64();
+    for (const auto& [_, tablets] : tablets_before) {
+      for (const auto& tablet_id : tablets) {
+        cdc::CDCStateTableEntry entry(tablet_id, stream_id);
+        entry.checkpoint = OpId::Invalid();
+        entry.active_time = 0;
+        entry.cdc_sdk_safe_time = now;
+        initial.push_back(std::move(entry));
+      }
+    }
+    RETURN_NOT_OK(cdc_state_table_->UpsertEntries(initial));
+  }
+
+  RETURN_NOT_OK(SetAllCDCSDKRetentionBarriers(
+      rpc, epoch, to_add, stream_id, /*has_consistent_snapshot_option=*/true,
+      require_history_cutoff, UseAlterTableThrottler::kTrue));
+
+  // The per-tablet AlterTable callbacks only log a failure, so check that every checkpoint landed.
+  std::set<TabletId> expected;
+  {
+    std::vector<cdc::CDCStateTableKey> keys;
+    for (const auto& [_, tablets] : tablets_before) {
+      for (const auto& tablet_id : tablets) {
+        keys.emplace_back(tablet_id, stream_id);
+      }
+    }
+    auto rows = VERIFY_RESULT(cdc_state_table_->TryFetchEntries(
+        keys, cdc::CDCStateTableEntrySelector().IncludeCheckpoint()));
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto& row = rows[i];
+      if (!row || !row->checkpoint || *row->checkpoint == OpId::Invalid()) {
+        expected.insert(keys[i].tablet_id);
+      }
+    }
+  }
+  if (!expected.empty()) {
+    return STATUS_FORMAT(
+        TryAgain, "Retention barrier checkpoints missing for $0 tablet(s) of stream $1, e.g. $2; "
+        "retry the add", expected.size(), stream_id, *expected.begin());
+  }
+
+  // An active time equal to the stream creation time would mark the tablets as not of interest
+  // after cdcsdk_tablet_not_of_interest_timeout_secs.
+  auto add_time = Clock()->MaxGlobalNow();
+  auto active_time = GetCurrentTimeMicros();
+  std::vector<cdc::CDCStateTableEntry> entries;
+  for (const auto& [_, tablets] : tablets_before) {
+    for (const auto& tablet_id : tablets) {
+      cdc::CDCStateTableEntry entry(tablet_id, stream_id);
+      entry.active_time = active_time;
+      entry.cdc_sdk_safe_time = add_time.ToUint64();
+      entry.last_replication_time = add_time.GetPhysicalValueMicros();
+      entries.push_back(std::move(entry));
+    }
+  }
+  RETURN_NOT_OK(cdc_state_table_->UpsertEntries(entries));
+
+  for (const auto& table_id : to_add) {
+    auto table = VERIFY_RESULT(FindTableById(table_id));
+    if (table->LockForRead()->started_hiding_or_deleting()) {
+      return STATUS_FORMAT(NotFound, "Table $0 was dropped during the add", table_id);
+    }
+    std::set<TabletId> now;
+    for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+      now.insert(tablet->id());
+    }
+    if (now != tablets_before[table_id]) {
+      return STATUS_FORMAT(
+          TryAgain, "Tablets of table $0 changed during the add (a split?); retry the add",
+          table_id);
+    }
+  }
+
+  // The table ids go in last, so a tablet only becomes pollable once its checkpoint exists.
+  {
+    auto l = stream->LockForWrite();
+    if (l->is_deleting()) {
+      return STATUS(
+          NotFound, "CDC stream is being deleted", MasterError(MasterErrorPB::OBJECT_NOT_FOUND));
+    }
+    std::unordered_set<TableId> present(l->table_id().begin(), l->table_id().end());
+    for (const auto& table_id : l->unqualified_table_id()) {
+      if (tablets_before.contains(table_id)) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Table $0 was removed from stream $1 during the add", table_id,
+            stream_id);
+      }
+    }
+    for (const auto& table_id : to_add) {
+      if (present.insert(table_id).second) {
+        l.mutable_data()->pb.add_table_id(table_id);
+      }
+      if (use_replica_identity_map) {
+        l.mutable_data()->pb.mutable_replica_identity_map()->insert(
+            {table_id, replica_identities[table_id]});
+      }
+    }
+    // A failed write may still have been replicated, so its rows must stay.
+    se_cleanup.Cancel();
+    RETURN_ACTION_NOT_OK(
+        sys_catalog_->Upsert(leader_ready_term(), stream), "Updating CDC stream in system catalog");
+    l.Commit();
+  }
+  {
+    LockGuard lock(mutex_);
+    for (const auto& table_id : to_add) {
+      cdcsdk_tables_to_stream_map_[table_id].insert(stream_id);
+    }
+  }
+
+  std::unordered_set<TableId> repair(to_add.begin(), to_add.end());
+  repair.insert(skipped.begin(), skipped.end());
+  RETURN_NOT_OK(RepairCDCSDKStreamTablesAfterAdd(stream_id, repair));
+
+  for (const auto& table_id : to_add) {
+    resp->add_added_table_ids(table_id);
+  }
+  resp->set_add_time(add_time.ToUint64());
+  LOG_WITH_FUNC(INFO) << "Added tables " << AsString(to_add) << " to CDC stream " << stream_id
+                      << " at " << add_time;
+  return Status::OK();
+}
+
 Status CatalogManager::ValidateAndSyncCDCStateEntriesForCDCSDKStream(
     const ValidateAndSyncCDCStateEntriesForCDCSDKStreamRequestPB* req,
     ValidateAndSyncCDCStateEntriesForCDCSDKStreamResponsePB* resp, rpc::RpcContext* rpc) {
@@ -6567,6 +6978,11 @@ Status CatalogManager::ValidateAndSyncCDCStateEntriesForCDCSDKStream(
   }
 
   RETURN_NOT_OK(ValidateStreamForTableRemoval(stream));
+
+  // The sync deletes rows of tablets outside the stream's tables, which an add's rows are until it
+  // commits.
+  RETURN_NOT_OK(StartCDCSDKStreamCDCStateChange(stream_id));
+  auto se_done = ScopeExit([this, &stream_id] { EndCDCSDKStreamCDCStateChange(stream_id); });
 
   std::unordered_set<TableId> tables_in_stream_metadata;
   {

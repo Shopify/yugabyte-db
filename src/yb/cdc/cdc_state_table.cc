@@ -763,6 +763,63 @@ Result<std::optional<CDCStateTableEntry>> CDCStateTable::TryFetchEntry(
   return entry;
 }
 
+Result<std::vector<std::optional<CDCStateTableEntry>>> CDCStateTable::TryFetchEntries(
+    const std::vector<CDCStateTableKey>& keys, CDCStateTableEntrySelector&& field_filter) {
+  std::vector<std::optional<CDCStateTableEntry>> result(keys.size());
+  if (keys.empty()) {
+    return result;
+  }
+
+  std::vector<std::string> columns;
+  MoveCollection(&field_filter.columns_, &columns);
+
+  const auto kCdcStreamIdColumnId =
+      narrow_cast<ColumnIdRep>(Schema::first_column_id() + kCdcStreamIdIdx);
+
+  auto cdc_table = VERIFY_RESULT(GetTable());
+  auto session = VERIFY_RESULT(MakeSession());
+
+  std::vector<client::YBqlReadOpPtr> read_ops;
+  read_ops.reserve(keys.size());
+  for (const auto& key : keys) {
+    DCHECK(!key.tablet_id.empty() && key.stream_id);
+    auto read_op = cdc_table->NewReadOp(session->arena());
+    auto* const req_read = read_op->mutable_request();
+    QLAddStringHashValue(req_read, key.tablet_id);
+    QLSetStringCondition(
+        req_read->mutable_where_expr()->mutable_condition(), kCdcStreamIdColumnId, QL_OP_EQUAL,
+        key.CompositeStreamId());
+    req_read->mutable_column_refs()->add_ids(kCdcStreamIdColumnId);
+    cdc_table->AddColumns(columns, req_read);
+    session->Apply(read_op);
+    read_ops.push_back(std::move(read_op));
+  }
+
+  auto callback_state = FlushCallbackState::Create();
+  session->FlushAsync(
+      [callback_state, local_shutdown = shutdown_](client::FlushStatus* flush_status) {
+        callback_state->CallbackDone(std::move(*flush_status), *local_shutdown);
+      });
+  RETURN_NOT_OK(callback_state->WaitForCallbackOrShutdown(*shutdown_));
+  RETURN_NOT_OK(callback_state->GetStatus());
+
+  for (size_t k = 0; k < keys.size(); ++k) {
+    auto row_block = ql::RowsResult(read_ops[k].get()).GetRowBlock();
+    if (row_block->row_count() == 0) {
+      continue;
+    }
+    SCHECK(
+        row_block->row_count() == 1, IllegalState, "Multiple rows returned for key ",
+        keys[k].ToString());
+    CDCStateTableEntry entry(keys[k]);
+    for (size_t i = 0; i < columns.size(); i++) {
+      RETURN_NOT_OK(DeserializeColumn(row_block->row(0).column(i), columns[i], &entry));
+    }
+    result[k] = std::move(entry);
+  }
+  return result;
+}
+
 void CDCStateTable::Shutdown() {
   shutdown_->SetShuttingDown();
 }

@@ -179,6 +179,12 @@ class CDCStateTable {
   Result<std::optional<CDCStateTableEntry>> TryFetchEntry(
       const CDCStateTableKey& key, CDCStateTableEntrySelector&& field_filter = {}) EXCLUDES(mutex_);
 
+  // Gets the rows of the given keys in one flush. The result has one element per key, in order,
+  // nullopt for a key with no row.
+  Result<std::vector<std::optional<CDCStateTableEntry>>> TryFetchEntries(
+      const std::vector<CDCStateTableKey>& keys, CDCStateTableEntrySelector&& field_filter = {})
+      EXCLUDES(mutex_);
+
   void Shutdown();
 
  private:
