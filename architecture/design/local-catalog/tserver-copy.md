@@ -327,19 +327,19 @@ peer deletes the copy (`DeleteLocalCatalogTablet`) before it retries. An attempt
 before that leaves at most partial files, which the next attempt's `force_reseed` deletes.
 
 **Private-copy rewrites in the RBS client.** `RemoteBootstrapClient::SetPrivateCopyOfSourceTablet
-(source_tablet_id, local_peer_pb)` (`remote_bootstrap_client.cc:214`), called before `Start`:
+(source_tablet_id, local_peer_pb)` (`remote_bootstrap_client.cc:215`), called before `Start`:
 
 - The Begin request names `source_tablet_id`; everything local uses the local id.
-- On the received superblock, before it is loaded or saved (290): `raft_group_id` and
+- On the received superblock, before it is loaded or saved (297): `raft_group_id` and
   `kv_store.kv_store_id` are set to the local id, since the load refuses a foreign
-  `raft_group_id` (section 2). `ResetPrivateCopySuperBlock` (151) clears active restorations, snapshot
-  schedule, CDC, xCluster, `wal_retention_secs` and stateful service state: none of it applies to
-  a tablet the source's master does not know about, and kept, the schedules and retention would
-  pin the copy's history and WAL. Active restorations would also install the restore operation
-  filter (`tablet.cc:7268`), which only master's snapshot coordinator lifts. It keeps
-  `restoration_hybrid_time`, as the prototype does, so after a completed restore the copy's
+  `raft_group_id` (section 2). `ResetPrivateCopySuperBlock` (153) clears active restorations,
+  snapshot schedule, CDC, xCluster, `wal_retention_secs` and stateful service state: none of it
+  applies to a tablet the source's master does not know about, and kept, the schedules and
+  retention would pin the copy's history and WAL. Active restorations would also install the
+  restore operation filter (`tablet.cc:7268`), which only master's snapshot coordinator lifts. It
+  keeps `restoration_hybrid_time`, as the prototype does, so after a completed restore the copy's
   participant ignores the same transactions as master's (`IgnoreAllTransactionsStartedBefore`).
-- `WriteConsensusMetadata` (835) writes a committed config holding this tserver alone, as a voter,
+- `WriteConsensusMetadata` (836) writes a committed config holding this tserver alone, as a voter,
   and keeps the source's `current_term`, so the replayed entries are not from a future term.
 
 Everything else in the superblock is kept: `primary_table_id`, `partition`, `colocated` and
@@ -359,15 +359,15 @@ restore's per-database hybrid-time filter hides the same rows on the copy as on 
   would make replay start from the earliest retained segment instead of the flushed op id, which
   for the sys catalog means replaying initdb's WAL.
 - After replay, the cmeta config is forced back to this tserver alone and the pending config is
-  cleared (2912-2931). Replay of the source's CHANGE_CONFIG ops installs the source's peers
+  cleared (2914-2932). Replay of the source's CHANGE_CONFIG ops installs the source's peers
   (section 2), and consensus would otherwise replicate to them.
 - The uncommitted tail is dropped (below).
 - Not registered with the CDC service for the xCluster min index, not blocked from the load
-  balancer, not validated by the metadata validator, and not woken in the tier reconciler (3005,
-  3039-3055). The validator would ask master about tables master does not associate with this
-  tablet.
+  balancer, not validated by the metadata validator, and not woken in the tier reconciler (2870,
+  3010, 3044-3060). The validator would ask master about tables master does not associate with
+  this tablet.
 
-The peer's maintenance ops (WAL GC, stale-barrier reset) are registered as for any tablet (3010),
+The peer's maintenance ops (WAL GC, stale-barrier reset) are registered as for any tablet (3015),
 and its state-change callback does nothing, since the copy is never reported.
 
 **The uncommitted tail.** The copied log can end with entries the source never committed: the
@@ -375,16 +375,17 @@ session ships the active segment (section 2). Replay knows `last_committed_id` o
 conservatively. The entries above it are orphaned replicates that `RaftConsensus::Start` would turn
 into pending ops, and as the only voter the copy would commit them. For the private copy,
 `OpenTabletPeer` drops the orphaned replicates and sets `last_id = last_committed_id`
-(2933-2942), so consensus starts from the last committed entry. The copy's first own entry, the
+(2934-2947), so consensus starts from the last committed entry. The copy's first own entry, the
 election's no-op, then overwrites the tail at a lower index in a higher term. Master pushes from
 `P`, so anything in the tail that master did commit still arrives.
 
 **The initial position.** `P`, the master op id the copy holds every change up to, is the
 replay's `last_committed_id`, taken in `OpenTabletPeer` before consensus starts. It cannot be read
 from consensus after open: the failure detector is armed when consensus starts, and as the only
-voter the copy can elect itself and commit its own no-op before any later read. It is exposed as `LocalCatalogCopy::applied_op_id()`. Every entry at or
-below it is a committed master entry, applied by replay, and every entry above it was dropped. So
-the copy holds exactly the master's tablet at `P`.
+voter the copy can elect itself and commit its own no-op before any later read. It is exposed as
+`LocalCatalogCopy::applied_op_id()`. Every entry at or below it is a committed master entry,
+applied by replay, and every entry above it was dropped. So the copy holds exactly the master's
+tablet at `P`.
 
 **Not handled: a DDL open at download time.** A DDL transaction open on the source when the files
 are downloaded leaves native intents in the copy. Its APPLY can arrive only as a pushed external
