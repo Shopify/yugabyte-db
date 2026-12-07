@@ -31,6 +31,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/flags.h"
+#include "yb/util/flags/auto_flags.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/result.h"
 
@@ -38,6 +39,14 @@ using namespace std::literals;
 
 DEFINE_RUNTIME_uint64(snapshot_coordinator_cleanup_delay_ms, 30000,
               "Delay for snapshot cleanup after deletion.");
+
+DEFINE_RUNTIME_AUTO_bool(snapshot_prune_unused_sys_catalog_fields, kExternal, false, true,
+    "Omit unused runtime/consensus fields (such as committed_consensus_state on tablets and "
+    "fully_applied_* duplicates on tables) when serializing SysRowEntries for snapshots.");
+
+DEFINE_RUNTIME_AUTO_bool(snapshot_prune_entries_on_delete, kLocalPersisted, false, true,
+    "Drop non-namespace SysRowEntries from the leader-generated delete-complete snapshot "
+    "write so delete completion does not replicate full table/tablet metadata.");
 
 DEFINE_test_flag(bool, treat_hours_as_milliseconds_for_snapshot_expiry, false,
     "Test only flag to expire snapshots after x milliseconds instead of x hours. Used "
@@ -48,6 +57,62 @@ namespace yb::master {
 Result<dockv::KeyBytes> EncodedSnapshotKey(
     const TxnSnapshotId& id, SnapshotCoordinatorContext* context) {
   return EncodedKey(SysRowEntryType::SNAPSHOT, id.AsSlice(), context);
+}
+
+SysTabletsEntryPB PruneSysTabletEntryForSnapshot(const SysTabletsEntryPB& src) {
+  SysTabletsEntryPB dst;
+  dst.set_table_id(src.table_id());
+  if (src.has_state()) {
+    dst.set_state(src.state());
+  }
+  if (src.has_partition()) {
+    *dst.mutable_partition() = src.partition();
+  }
+  if (src.has_colocated()) {
+    dst.set_colocated(src.colocated());
+  }
+  return dst;
+}
+
+void PruneSysTableEntryForSnapshot(SysTablesEntryPB* pb) {
+  // Keep persistent schema/partition/index/colocation fields needed by export, import, restore,
+  // and clone; clear duplicate applied copies and runtime-only state.
+  pb->clear_fully_applied_schema();
+  pb->clear_fully_applied_schema_version();
+  pb->clear_fully_applied_indexes();
+  pb->clear_fully_applied_index_info();
+  pb->clear_backfill_jobs();
+  pb->clear_xcluster_table_info();
+  pb->clear_xcluster_pending_wal_anchor_deletion_source_table_id();
+  pb->clear_transaction();
+  pb->clear_online_schema_change_job();
+  pb->clear_state_msg();
+  pb->clear_hosted_stateful_services();
+  pb->clear_last_full_compaction_request_time();
+  pb->clear_table_backfill_pin_job_id();
+  pb->clear_updates_only_index_permissions();
+  pb->clear_hide_state();
+  pb->clear_hide_hybrid_time();
+}
+
+void SerializeSysTabletEntryForSnapshot(
+    const SysTabletsEntryPB& src, bool prune, std::string* out) {
+  if (prune) {
+    CHECK(PruneSysTabletEntryForSnapshot(src).SerializeToString(out));
+  } else {
+    CHECK(src.SerializeToString(out));
+  }
+}
+
+void SerializeSysTableEntryForSnapshot(
+    const SysTablesEntryPB& src, bool prune, std::string* out) {
+  if (prune) {
+    SysTablesEntryPB copy = src;
+    PruneSysTableEntryForSnapshot(&copy);
+    CHECK(copy.SerializeToString(out));
+  } else {
+    CHECK(src.SerializeToString(out));
+  }
 }
 
 namespace {
@@ -146,13 +211,30 @@ Status SnapshotState::ToEntryPB(
 
 Status SnapshotState::StoreToWriteBatch(docdb::KeyValueWriteBatchPB* out) {
   ++version_;
+  return StoreToWriteBatchWithVersion(out, version_, /* prune_non_namespace_entries= */ false);
+}
+
+Status SnapshotState::StoreCompletionToWriteBatch(
+    docdb::KeyValueWriteBatchPB* out, bool prune_non_namespace_entries) const {
+  // Serialize a higher version without mutating version_ so ApplyWritePair replaces this entry on
+  // all replicas (including the leader) once the write commits, and a failed or stale-term write
+  // cannot advance version_ past a subsequent leader's committed update.
+  return StoreToWriteBatchWithVersion(out, version_ + 1, prune_non_namespace_entries);
+}
+
+Status SnapshotState::StoreToWriteBatchWithVersion(
+    docdb::KeyValueWriteBatchPB* out, int64_t version, bool prune_non_namespace_entries) const {
   auto encoded_key = VERIFY_RESULT(EncodedSnapshotKey(id_, &context()));
   auto pair = out->add_write_pairs();
   pair->set_key(encoded_key.AsSlice().cdata(), encoded_key.size());
   faststring value;
   value.push_back(dockv::ValueEntryTypeAsChar::kString);
   SysSnapshotEntryPB entry;
-  RETURN_NOT_OK(ToEntryPB(&entry, ForClient::kFalse, ListSnapshotsDetailOptionsPB()));
+  const auto options = prune_non_namespace_entries
+      ? ListSnapshotsDetailOptionsFactory::CreateWithNamespaceOnly()
+      : ListSnapshotsDetailOptionsPB();
+  RETURN_NOT_OK(ToEntryPB(&entry, ForClient::kFalse, options));
+  entry.set_version(version);
   RETURN_NOT_OK(pb_util::AppendToString(entry, &value));
   pair->set_value(value.data(), value.size());
   return Status::OK();
@@ -237,6 +319,18 @@ bool SnapshotState::ShouldUpdate(const SnapshotState& other) const {
   return version() < other_version;
 }
 
+void SnapshotState::CopyTransientStateFrom(const SnapshotState& existing) {
+  if (initial_state() != existing.initial_state()) {
+    return;
+  }
+  if (existing.delete_started_) {
+    delete_started_ = true;
+  }
+  if (existing.cleanup_tracker_.Started() && !cleanup_tracker_.Started()) {
+    WARN_NOT_OK(cleanup_tracker_.Start(), "Failed to preserve cleanup tracker state");
+  }
+}
+
 Result<bool> SnapshotState::Complete() const {
   return VERIFY_RESULT(AggregatedState()) == SysSnapshotEntryPB::COMPLETE;
 }
@@ -314,6 +408,12 @@ ListSnapshotsDetailOptionsPB ListSnapshotsDetailOptionsFactory::CreateWithNoDeta
   result.set_show_udtype_details(false);
   result.set_show_table_details(false);
   result.set_show_tablet_details(false);
+  return result;
+}
+
+ListSnapshotsDetailOptionsPB ListSnapshotsDetailOptionsFactory::CreateWithNamespaceOnly() {
+  auto result = CreateWithNoDetails();
+  result.set_show_namespace_details(true);
   return result;
 }
 
