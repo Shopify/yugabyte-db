@@ -55,11 +55,15 @@
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
+#include "yb/util/tsan_util.h"
 
 DECLARE_bool(enable_leader_failure_detection);
 DECLARE_bool(never_fsync);
-DECLARE_int64(protege_synchronization_timeout_ms);
+DECLARE_double(leader_failure_max_missed_heartbeat_periods);
+DECLARE_int32(raft_heartbeat_interval_ms);
+DECLARE_int32(raft_max_consecutive_lmp_mismatch_snoozes);
 DECLARE_int32(retryable_request_timeout_secs);
+DECLARE_int64(protege_synchronization_timeout_ms);
 
 METRIC_DECLARE_entity(table);
 METRIC_DECLARE_entity(tablet);
@@ -1059,6 +1063,326 @@ TEST_F(RaftConsensusLeaderTransferTest, TransfersToLaggingProtegeAfterTimeout) {
   ASSERT_OK(WaitFor(
       [this]() -> Result<bool> { return consensus_->GetActiveRole() == PeerRole::FOLLOWER; },
       MonoDelta::FromSeconds(10), "Leadership transferred after timeout"));
+}
+
+namespace {
+
+class CountingVotePeerProxy : public TestPeerProxy {
+ public:
+  CountingVotePeerProxy(ThreadPool* pool, std::atomic<int>* vote_requests)
+      : TestPeerProxy(pool), vote_requests_(vote_requests) {}
+
+  void UpdateAsync(const LWConsensusRequestPB* request,
+                   RequestTriggerMode trigger_mode,
+                   LWConsensusResponsePB* response,
+                   rpc::RpcController* controller,
+                   const rpc::ResponseCallback& callback) override {
+    RegisterCallbackAndRespond(Method::kUpdate, callback);
+  }
+
+  void RequestConsensusVoteAsync(const VoteRequestPB* request,
+                                 VoteResponsePB* response,
+                                 rpc::RpcController* controller,
+                                 const rpc::ResponseCallback& callback) override {
+    vote_requests_->fetch_add(1, std::memory_order_acq_rel);
+    response->set_responder_uuid(request->dest_uuid());
+    response->set_preelection(request->preelection());
+    response->set_responder_term(
+        request->preelection() ? request->candidate_term() - 1 : request->candidate_term());
+    response->set_vote_granted(false);
+    RegisterCallbackAndRespond(Method::kRequestVote, callback);
+  }
+
+ private:
+  std::atomic<int>* vote_requests_;
+};
+
+class CountingVotePeerProxyFactory : public PeerProxyFactory {
+ public:
+  CountingVotePeerProxyFactory(ThreadPool* pool, std::atomic<int>* vote_requests)
+      : pool_(pool),
+        vote_requests_(vote_requests),
+        messenger_(rpc::CreateAutoShutdownMessengerHolder(
+            CHECK_RESULT(rpc::MessengerBuilder("lmp-snooze-test").Build()))) {}
+
+  PeerProxyPtr NewProxy(const RaftPeerPB& peer_pb) override {
+    return std::make_unique<CountingVotePeerProxy>(pool_, vote_requests_);
+  }
+
+  rpc::Messenger* messenger() const override {
+    return messenger_.get();
+  }
+
+ private:
+  ThreadPool* pool_;
+  std::atomic<int>* vote_requests_;
+  rpc::AutoShutdownMessengerHolder messenger_;
+};
+
+class ToggleableWriteStopOperationFactory : public MockOperationFactory {
+ public:
+  bool AreWritesStopped() override {
+    return writes_stopped_.load(std::memory_order_acquire);
+  }
+
+  void SetWritesStopped(bool stopped) {
+    writes_stopped_.store(stopped, std::memory_order_release);
+  }
+
+ private:
+  std::atomic<bool> writes_stopped_{false};
+};
+
+} // namespace
+
+class RaftConsensusLmpSnoozeTest : public RaftConsensusTest {
+ public:
+  void SetUp() override {
+    RaftConsensusTest::SetUp();
+    saved_fd_ = FLAGS_enable_leader_failure_detection;
+    saved_hb_ms_ = FLAGS_raft_heartbeat_interval_ms;
+    saved_missed_periods_ = FLAGS_leader_failure_max_missed_heartbeat_periods;
+    saved_max_lmp_snoozes_ = FLAGS_raft_max_consecutive_lmp_mismatch_snoozes;
+
+    // 100 ms * kTimeMultiplier * 6 = 600 ms * kTimeMultiplier election timeout.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_leader_failure_detection) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_heartbeat_interval_ms) = 100 * kTimeMultiplier;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 6.0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = 2;
+
+    ASSERT_OK(ThreadPoolBuilder("counting-vote-proxy").set_max_threads(2).Build(&vote_proxy_pool_));
+    auto write_stop_factory = std::make_unique<ToggleableWriteStopOperationFactory>();
+    write_stop_factory_ = write_stop_factory.get();
+    operation_factory_ = std::move(write_stop_factory);
+  }
+
+  void TearDown() override {
+    if (consensus_) {
+      consensus_->Shutdown();
+    }
+    if (vote_proxy_pool_) {
+      // Execute all queued vote callbacks before Shutdown() so no in-flight LeaderElection is
+      // destroyed undecided (which hits DCHECK(has_responded_) in ~LeaderElection).
+      vote_proxy_pool_->Wait();
+      vote_proxy_pool_->Shutdown();
+    }
+    consensus_.reset();
+    vote_proxy_pool_.reset();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_leader_failure_detection) = saved_fd_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_heartbeat_interval_ms) = saved_hb_ms_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) =
+        saved_missed_periods_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) =
+        saved_max_lmp_snoozes_;
+    RaftConsensusTest::TearDown();
+  }
+
+  void StartFollowerAtTerm1Committed1() {
+    SetUpConsensus(kMinimumTerm, /* num_peers= */ 3,
+                   std::make_unique<CountingVotePeerProxyFactory>(
+                       vote_proxy_pool_.get(), &vote_requests_));
+    SetUpGeneralExpectations();
+    ConsensusBootstrapInfo info;
+    ASSERT_OK(consensus_->Start(info));
+
+    leader_uuid_ = config_.peers(0).permanent_uuid();
+    other_follower_uuid_ = config_.peers(1).permanent_uuid();
+
+    // Accept and commit OpId(1, 1) from the leader so the follower is established in term 1.
+    auto req_ptr = rpc::MakeSharedMessage<LWConsensusRequestPB>();
+    *req_ptr = MakeConsensusRequest(/* caller_term= */ 1, leader_uuid_, OpId::Min());
+    AddNoOpToConsensusRequest(req_ptr.get(), OpId(1, 1));
+    OpId(1, 1).ToPB(req_ptr->mutable_committed_op_id());
+    LWConsensusResponsePB resp(&req_ptr->arena());
+    ASSERT_OK(consensus_->Update(req_ptr, &resp, CoarseBigDeadline()));
+    ASSERT_FALSE(resp.status().has_error()) << resp.ShortDebugString();
+    ASSERT_EQ(consensus_->GetLastCommittedOpId(), OpId(1, 1));
+  }
+
+  void SendAcceptedHeartbeat(int64_t caller_term, const OpId& op_id) {
+    auto req_ptr = rpc::MakeSharedMessage<LWConsensusRequestPB>();
+    *req_ptr = MakeConsensusRequest(caller_term, leader_uuid_, op_id);
+    op_id.ToPB(req_ptr->mutable_committed_op_id());
+    LWConsensusResponsePB resp(&req_ptr->arena());
+    ASSERT_OK(consensus_->Update(req_ptr, &resp, CoarseBigDeadline()));
+    ASSERT_FALSE(resp.status().has_error()) << resp.ShortDebugString();
+  }
+
+  void SendLmpProbe(
+      int64_t caller_term, const OpId& preceding_id, const OpId& committed_id,
+      ConsensusErrorPB::Code expected_error = ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH,
+      std::optional<uint32_t> lease_duration_ms = std::nullopt) {
+    auto req_ptr = rpc::MakeSharedMessage<LWConsensusRequestPB>();
+    *req_ptr = MakeConsensusRequest(caller_term, leader_uuid_, preceding_id);
+    committed_id.ToPB(req_ptr->mutable_committed_op_id());
+    if (lease_duration_ms) {
+      req_ptr->set_leader_lease_duration_ms(*lease_duration_ms);
+    }
+    LWConsensusResponsePB resp(&req_ptr->arena());
+    ASSERT_OK(consensus_->Update(req_ptr, &resp, CoarseBigDeadline()));
+    ASSERT_TRUE(resp.status().has_error()) << resp.ShortDebugString();
+    ASSERT_EQ(resp.status().error().code(), expected_error) << resp.ShortDebugString();
+  }
+
+ protected:
+  std::unique_ptr<ThreadPool> vote_proxy_pool_;
+  std::atomic<int> vote_requests_{0};
+  ToggleableWriteStopOperationFactory* write_stop_factory_ = nullptr;
+  std::string leader_uuid_;
+  std::string other_follower_uuid_;
+  bool saved_fd_ = false;
+  int32_t saved_hb_ms_ = 500;
+  double saved_missed_periods_ = 6.0;
+  int32_t saved_max_lmp_snoozes_ = 2;
+};
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchWithCommittedProgressSnoozesWithoutWithholdingVotes) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = 0;
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+
+  // Repeated 0-op probes whose committed_op_id keeps advancing prove the leader holds a quorum.
+  // Span > 2x the 600 ms election timeout while injecting a large lease to ensure LMP probes do
+  // not record leader leases or extend withhold_votes_until_.
+  const auto probe_interval = MonoDelta::FromMilliseconds(200 * kTimeMultiplier);
+  for (int i = 2; i <= 8; ++i) {
+    SleepFor(probe_interval);
+    ASSERT_NO_FATALS(SendLmpProbe(
+        /* caller_term= */ 1, OpId(1, 100), OpId(1, i),
+        ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH, /* lease_duration_ms= */ 60000));
+    ASSERT_EQ(vote_requests_.load(), 0)
+        << "Follower started election despite leader committed_op_id advancing to " << i;
+  }
+
+  // Original accepted update's 600 ms withhold_votes_until_ window has long expired; LMP probes
+  // must not have extended it, so a pre-election RequestVote must NOT fail with LEADER_IS_ALIVE
+  // and must NOT report the 60 s lease carried on the LMP probe.
+  VoteRequestPB vote_req;
+  vote_req.set_dest_uuid(consensus_->peer_uuid());
+  vote_req.set_tablet_id(kTestTablet);
+  vote_req.set_candidate_uuid(other_follower_uuid_);
+  vote_req.set_candidate_term(2);
+  vote_req.set_preelection(true);
+  vote_req.set_ignore_live_leader(false);
+  OpId(1, 100).ToPB(vote_req.mutable_candidate_status()->mutable_last_received());
+
+  VoteResponsePB vote_resp;
+  ASSERT_OK(consensus_->RequestVote(&vote_req, &vote_resp));
+  ASSERT_TRUE(vote_resp.vote_granted()) << vote_resp.ShortDebugString();
+  ASSERT_EQ(vote_resp.remaining_leader_lease_duration_ms_size(), 0);
+}
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchWithoutProgressBoundedAndAllowsFailover) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = 2;
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+
+  const auto step = MonoDelta::FromMilliseconds(250 * kTimeMultiplier);
+  // First two probes without committed progress snooze the failure detector (covering transient
+  // slow-transfer retries before the entry reaches quorum).
+  for (int i = 0; i < 2; ++i) {
+    SleepFor(step);
+    ASSERT_NO_FATALS(SendLmpProbe(/* caller_term= */ 1, OpId(1, 5), OpId(1, 1)));
+    ASSERT_EQ(vote_requests_.load(), 0);
+  }
+  // 750 ms * kTimeMultiplier have elapsed (> 600 ms timeout) with 2nd probe still keeping FD alive.
+  SleepFor(step);
+  ASSERT_EQ(vote_requests_.load(), 0);
+
+  // Subsequent probes with no committed progress must stop snoozing so a permanently blackholed
+  // or leaseless leader cannot suppress failover forever.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        SendLmpProbe(/* caller_term= */ 1, OpId(1, 5), OpId(1, 1));
+        return vote_requests_.load() > 0;
+      },
+      MonoDelta::FromSeconds(10),
+      "Follower triggers election once consecutive no-progress LMP snooze budget is exhausted",
+      MonoDelta::FromMilliseconds(100 * kTimeMultiplier)));
+}
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchStuckHighCommittedIndexAllowsFailover) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = 1;
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+
+  // Even when the leader's committed_op_id (10) is ahead of the follower's (1), if it stops
+  // advancing (e.g., leader lost quorum after committing 10), only the first probe advances the
+  // watermark; subsequent probes consume the bounded budget and then allow failover.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        SendLmpProbe(/* caller_term= */ 1, OpId(1, 20), OpId(1, 10));
+        return vote_requests_.load() > 0;
+      },
+      MonoDelta::FromSeconds(10),
+      "Follower triggers election when leader's high committed_op_id stops advancing",
+      MonoDelta::FromMilliseconds(150 * kTimeMultiplier)));
+}
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchBudgetResetsAfterAcceptedUpdate) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = 1;
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+
+  const auto step = MonoDelta::FromMilliseconds(250 * kTimeMultiplier);
+  // Consume the single no-progress snooze budget.
+  SleepFor(step);
+  ASSERT_NO_FATALS(SendLmpProbe(/* caller_term= */ 1, OpId(1, 5), OpId(1, 1)));
+  ASSERT_EQ(vote_requests_.load(), 0);
+
+  // An accepted update resets the consecutive LMP snooze counter.
+  ASSERT_NO_FATALS(SendAcceptedHeartbeat(/* caller_term= */ 1, OpId(1, 1)));
+
+  // A subsequent no-progress LMP probe gets a fresh snooze budget and keeps FD alive past timeout.
+  SleepFor(step);
+  ASSERT_NO_FATALS(SendLmpProbe(/* caller_term= */ 1, OpId(1, 5), OpId(1, 1)));
+  SleepFor(MonoDelta::FromMilliseconds(400 * kTimeMultiplier));
+  ASSERT_EQ(vote_requests_.load(), 0);
+}
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchInvalidTermNeverSnoozes) {
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+
+  // Advance follower to term 2 via an accepted heartbeat.
+  ASSERT_NO_FATALS(SendAcceptedHeartbeat(/* caller_term= */ 2, OpId(1, 1)));
+
+  // Probes from stale term 1 must return INVALID_TERM and must NOT snooze the failure detector,
+  // even if they carry a high committed_op_id.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        SendLmpProbe(
+            /* caller_term= */ 1, OpId(1, 100), OpId(1, 100), ConsensusErrorPB::INVALID_TERM);
+        return vote_requests_.load() > 0;
+      },
+      MonoDelta::FromSeconds(10),
+      "Follower triggers election despite stale-term UpdateConsensus probes",
+      MonoDelta::FromMilliseconds(100 * kTimeMultiplier)));
+}
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchKillSwitchDisablesSnooze) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = -1;
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+
+  int committed_idx = 2;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        SendLmpProbe(/* caller_term= */ 1, OpId(1, 100), OpId(1, committed_idx++));
+        return vote_requests_.load() > 0;
+      },
+      MonoDelta::FromSeconds(10),
+      "Follower triggers election when LMP-mismatch snoozing is disabled",
+      MonoDelta::FromMilliseconds(100 * kTimeMultiplier)));
+}
+
+TEST_F(RaftConsensusLmpSnoozeTest, LmpMismatchWriteStoppedFollowerSnoozes) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = 0;
+  ASSERT_NO_FATALS(StartFollowerAtTerm1Committed1());
+  write_stop_factory_->SetWritesStopped(true);
+
+  // Even with max_consecutive_lmp_mismatch_snoozes == 0 and no committed progress, a follower
+  // rejecting writes locally due to RocksDB write stop snoozes on valid-leader LMP probes.
+  const auto probe_interval = MonoDelta::FromMilliseconds(200 * kTimeMultiplier);
+  for (int i = 0; i < 6; ++i) {
+    SleepFor(probe_interval);
+    ASSERT_NO_FATALS(SendLmpProbe(/* caller_term= */ 1, OpId(1, 10), OpId(1, 1)));
+    ASSERT_EQ(vote_requests_.load(), 0);
+  }
 }
 
 } // namespace yb::consensus

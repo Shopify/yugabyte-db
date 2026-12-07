@@ -67,15 +67,19 @@
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
 #include "yb/util/threadpool.h"
+#include "yb/util/tsan_util.h"
 
-DECLARE_int32(raft_heartbeat_interval_ms);
-DECLARE_int32(retryable_request_timeout_secs);
+DECLARE_bool(enable_consensus_exponential_backoff);
 DECLARE_bool(enable_leader_failure_detection);
-DECLARE_bool(raft_monotonic_last_received_current_leader);
 DECLARE_bool(enable_wal_sync_on_consensus_update);
-DECLARE_int32(interval_durable_wal_write_ms);
-DECLARE_int32(bytes_durable_wal_write_mb);
 DECLARE_bool(never_fsync);
+DECLARE_bool(raft_monotonic_last_received_current_leader);
+DECLARE_double(leader_failure_max_missed_heartbeat_periods);
+DECLARE_int32(bytes_durable_wal_write_mb);
+DECLARE_int32(interval_durable_wal_write_ms);
+DECLARE_int32(raft_heartbeat_interval_ms);
+DECLARE_int32(raft_max_consecutive_lmp_mismatch_snoozes);
+DECLARE_int32(retryable_request_timeout_secs);
 
 METRIC_DECLARE_entity(table);
 METRIC_DECLARE_entity(tablet);
@@ -1393,6 +1397,382 @@ TEST_F(RaftConsensusCatchupProbeTest, MonotonicAdvanceDisabledRestoresFreeze) {
       << obs.lrcl_after_probe2 << "; the kill switch did not restore the freeze.";
   ASSERT_LT(obs.lrcl_after_probe2, obs.probe2_preceding);
   ASSERT_EQ(obs.last_received_after_probe2, obs.conflicting_op);
+}
+
+namespace {
+
+// Simulates a single slow TCP connection for one follower in a 3-node Raft quorum:
+//   1. Once armed, the first non-empty UpdateConsensus to `slow_peer_uuid` stalls for
+//      `first_copy_timeout` and fails with TimedOut (matching consensus_rpc_timeout_ms).
+//   2. Exponential backoff sends a 0-op probe with preceding_id = last_appended; we forward it
+//      immediately and record whether the follower returned PRECEDING_ENTRY_DIDNT_MATCH.
+//   3. The subsequent resend (non-empty UpdateConsensus after LMP mismatch) is delayed by
+//      `resend_delay`, pushing total silence past the follower's election timeout unless the
+//      0-op LMP-mismatch probe snoozed the failure detector.
+struct SlowTransferState {
+  std::string slow_peer_uuid;
+  MonoDelta first_copy_timeout;
+  MonoDelta resend_delay;
+  std::atomic<bool> armed{false};
+  std::atomic<int> non_empty_updates_to_slow_peer{0};
+  std::atomic<int> lmp_mismatch_probes{0};
+  std::atomic<int> vote_requests_from_slow_peer{0};
+};
+
+} // namespace
+
+// A custom peer-proxy factory for RaftConsensusSlowTransferTest that intercepts UpdateConsensus
+// and RequestVote calls on the slow peer using a fixture-owned thread pool so shutdown drains
+// in-flight callbacks cleanly before destroying peer state.
+class SlowTransferPeerProxyFactory : public PeerProxyFactory {
+ public:
+  SlowTransferPeerProxyFactory(
+      ThreadPool* pool, TestPeerMapManager* peers, SlowTransferState* state)
+      : pool_(pool),
+        peers_for_slow_(peers),
+        state_(state),
+        messenger_(rpc::CreateAutoShutdownMessengerHolder(
+            CHECK_RESULT(rpc::MessengerBuilder("slow-transfer-test").Build()))) {}
+
+  PeerProxyPtr NewProxy(const RaftPeerPB& peer_pb) override {
+    return std::make_unique<InterceptingProxy>(
+        peer_pb.permanent_uuid(), pool_, peers_for_slow_, state_);
+  }
+
+  rpc::Messenger* messenger() const override {
+    return messenger_.get();
+  }
+
+ private:
+  class InterceptingProxy : public TestPeerProxy {
+   public:
+    InterceptingProxy(
+        std::string peer_uuid, ThreadPool* pool, TestPeerMapManager* peers,
+        SlowTransferState* state)
+        : TestPeerProxy(pool),
+          peer_uuid_(std::move(peer_uuid)),
+          peers_(peers),
+          state_(state) {}
+
+    void UpdateAsync(const LWConsensusRequestPB* request,
+                     RequestTriggerMode trigger_mode,
+                     LWConsensusResponsePB* response,
+                     rpc::RpcController* controller,
+                     const rpc::ResponseCallback& callback) override {
+      RegisterCallback(Method::kUpdate, callback);
+      auto request_copy = rpc::CopySharedMessage(*request);
+      WARN_NOT_OK(
+          pool_->SubmitFunc([this, request_copy = std::move(request_copy), response]() {
+            if (state_->armed.load(std::memory_order_acquire) &&
+                peer_uuid_ == state_->slow_peer_uuid &&
+                !request_copy->ops().empty()) {
+              const int attempt =
+                  state_->non_empty_updates_to_slow_peer.fetch_add(1, std::memory_order_acq_rel) +
+                  1;
+              if (attempt == 1) {
+                SleepFor(state_->first_copy_timeout);
+                response->Clear();
+                auto* error = response->mutable_error();
+                error->set_code(tserver::TabletServerErrorPB::UNKNOWN_ERROR);
+                StatusToPB(
+                    STATUS(TimedOut, "Simulated slow TCP transfer timeout"),
+                    error->mutable_status());
+                response->clear_status();
+                Respond(Method::kUpdate);
+                return;
+              }
+              if (attempt == 2) {
+                SleepFor(state_->resend_delay);
+              }
+            }
+
+            LWConsensusResponsePB other_peer_resp(&request_copy->arena());
+            std::shared_ptr<RaftConsensus> peer;
+            Status s = peers_->GetPeerByUuid(peer_uuid_, &peer);
+            if (s.ok()) {
+              s = peer->Update(request_copy, &other_peer_resp, CoarseBigDeadline());
+            }
+            if (!s.ok()) {
+              auto* error = other_peer_resp.mutable_error();
+              error->set_code(tserver::TabletServerErrorPB::UNKNOWN_ERROR);
+              StatusToPB(s, error->mutable_status());
+              other_peer_resp.clear_status();
+            } else if (state_->armed.load(std::memory_order_acquire) &&
+                       peer_uuid_ == state_->slow_peer_uuid &&
+                       request_copy->ops().empty() &&
+                       other_peer_resp.has_status() &&
+                       other_peer_resp.status().has_error() &&
+                       other_peer_resp.status().error().code() ==
+                           ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH) {
+              state_->lmp_mismatch_probes.fetch_add(1, std::memory_order_acq_rel);
+            }
+            response->CopyFrom(other_peer_resp);
+            Respond(Method::kUpdate);
+          }),
+          "Submit failed");
+    }
+
+    void RequestConsensusVoteAsync(const VoteRequestPB* request,
+                                   VoteResponsePB* response,
+                                   rpc::RpcController* controller,
+                                   const rpc::ResponseCallback& callback) override {
+      if (state_->armed.load(std::memory_order_acquire) &&
+          request->candidate_uuid() == state_->slow_peer_uuid) {
+        state_->vote_requests_from_slow_peer.fetch_add(1, std::memory_order_acq_rel);
+      }
+      RegisterCallback(Method::kRequestVote, callback);
+      VoteRequestPB request_copy = *request;
+      WARN_NOT_OK(
+          pool_->SubmitFunc([this, request_copy = std::move(request_copy), response]() {
+            VoteResponsePB other_peer_resp;
+            std::shared_ptr<RaftConsensus> peer;
+            Status s = peers_->GetPeerByUuid(peer_uuid_, &peer);
+            if (s.ok()) {
+              s = peer->RequestVote(&request_copy, &other_peer_resp);
+            }
+            if (!s.ok()) {
+              auto* error = other_peer_resp.mutable_error();
+              error->set_code(tserver::TabletServerErrorPB::UNKNOWN_ERROR);
+              StatusToPB(s, error->mutable_status());
+            }
+            response->CopyFrom(other_peer_resp);
+            Respond(Method::kRequestVote);
+          }),
+          "Submit failed");
+    }
+
+   private:
+    const std::string peer_uuid_;
+    TestPeerMapManager* const peers_;
+    SlowTransferState* const state_;
+  };
+
+  ThreadPool* const pool_;
+  TestPeerMapManager* const peers_for_slow_;
+  SlowTransferState* const state_;
+  rpc::AutoShutdownMessengerHolder messenger_;
+};
+
+class RaftConsensusSlowTransferTest : public RaftConsensusQuorumTest {
+ public:
+  void SetUp() override {
+    RaftConsensusQuorumTest::SetUp();
+    saved_fd_ = FLAGS_enable_leader_failure_detection;
+    saved_backoff_ = FLAGS_enable_consensus_exponential_backoff;
+    saved_hb_ms_ = FLAGS_raft_heartbeat_interval_ms;
+    saved_missed_periods_ = FLAGS_leader_failure_max_missed_heartbeat_periods;
+    saved_max_lmp_snoozes_ = FLAGS_raft_max_consecutive_lmp_mismatch_snoozes;
+    ASSERT_OK(ThreadPoolBuilder("slow-transfer-proxy").set_max_threads(8).Build(&slow_pool_));
+  }
+
+  void TearDown() override {
+    slow_state_.armed.store(false, std::memory_order_release);
+    // Stop all consensus timers and drain UpdateAsync while slow_pool_ is still running, then
+    // drain slow_pool_ so in-flight vote callbacks finish before closing logs or clearing peers.
+    if (peers_) {
+      for (auto& [_, consensus_ptr] : peers_->GetPeerMapCopy()) {
+        consensus_ptr->Shutdown();
+      }
+    }
+    if (slow_pool_) {
+      slow_pool_->Wait();
+      slow_pool_->Shutdown();
+    }
+    RaftConsensusQuorumTest::TearDown();
+    if (peers_) {
+      peers_->Clear();
+    }
+    slow_pool_.reset();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_leader_failure_detection) = saved_fd_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_consensus_exponential_backoff) = saved_backoff_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_heartbeat_interval_ms) = saved_hb_ms_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) =
+        saved_missed_periods_;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) =
+        saved_max_lmp_snoozes_;
+  }
+
+  void RunSlowTransferScenario(
+      int32_t max_lmp_snoozes, int* out_lmp_probes, int* out_vote_requests,
+      int64_t* out_term_before, int64_t* out_term_after,
+      double missed_heartbeat_periods = 10.0,
+      int32_t first_copy_timeout_ms = 300,
+      int32_t resend_delay_ms = 350) {
+    // 10x scaled timing reproducing a slow transfer followed by a 0-op backoff probe and resend:
+    //   heartbeat = 50 ms * kTimeMultiplier,
+    //   election timeout = missed_heartbeat_periods * heartbeat.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_leader_failure_detection) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_consensus_exponential_backoff) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_heartbeat_interval_ms) = 50 * kTimeMultiplier;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) =
+        missed_heartbeat_periods;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_max_consecutive_lmp_mismatch_snoozes) = max_lmp_snoozes;
+
+    ASSERT_OK(ThreadPoolBuilder("raft").Build(&raft_pool_));
+    ASSERT_OK(ThreadPoolBuilder("log").Build(&log_thread_pool_));
+    BuildInitialRaftConfigPB(3);
+    ASSERT_OK(BuildFsManagersAndLogs());
+
+    slow_state_.slow_peer_uuid = config_.peers(0).permanent_uuid();
+    slow_state_.first_copy_timeout =
+        MonoDelta::FromMilliseconds(first_copy_timeout_ms * kTimeMultiplier);
+    slow_state_.resend_delay = MonoDelta::FromMilliseconds(resend_delay_ms * kTimeMultiplier);
+
+    for (int i = 0; i < config_.peers_size(); ++i) {
+      auto proxy_factory = std::make_unique<SlowTransferPeerProxyFactory>(
+          slow_pool_.get(), peers_.get(), &slow_state_);
+      auto operation_factory = new TestOperationFactory();
+      std::string peer_uuid = config_.peers(i).permanent_uuid();
+      fs_managers_[i]->SetTabletPathByDataPath(kTestTablet, fs_managers_[i]->GetDataRootDirs()[0]);
+      auto cmeta = ASSERT_RESULT(ConsensusMetadata::Create(
+          fs_managers_[i], kTestTablet, peer_uuid, config_, kMinimumTerm));
+      RaftPeerPB local_peer_pb;
+      ASSERT_OK(GetRaftConfigMember(config_, peer_uuid, &local_peer_pb));
+      auto queue = std::make_unique<PeerMessageQueue>(
+          tablet_metric_entity_, logs_[i], MemTracker::FindOrCreateTracker(peer_uuid),
+          MemTracker::FindOrCreateTracker(peer_uuid), local_peer_pb, kTestTablet, clock_,
+          /* consensus_context= */ nullptr,
+          std::make_unique<rpc::Strand>(raft_notifications_pool_.get()));
+      auto pool_token = raft_pool_->NewToken(ThreadPool::ExecutionMode::CONCURRENT);
+      auto peer_manager = std::make_unique<PeerManager>(
+          options_.tablet_id, peer_uuid, proxy_factory.get(), queue.get(), pool_token.get(),
+          /* multi_raft_manager= */ nullptr);
+
+      auto retryable_requests =
+          std::make_unique<consensus::RetryableRequests>(parent_mem_trackers_[i], "");
+      retryable_requests->SetServerClock(clock_);
+      retryable_requests->SetRequestTimeout(FLAGS_retryable_request_timeout_secs);
+      retryable_requests_.push_back(std::move(retryable_requests));
+
+      std::shared_ptr<RaftConsensus> peer(new RaftConsensus(
+          options_, std::move(cmeta), std::move(proxy_factory), std::move(queue),
+          std::move(peer_manager), std::move(pool_token), table_metric_entity_,
+          tablet_metric_entity_, peer_uuid, clock_, operation_factory, logs_[i],
+          parent_mem_trackers_[i], Bind(&DoNothing), DEFAULT_TABLE_TYPE,
+          retryable_requests_.back().get()));
+      operation_factory->SetConsensus(peer.get());
+      operation_factories_.emplace_back(operation_factory);
+      peers_->AddPeer(peer_uuid, peer);
+    }
+
+    ASSERT_OK(StartPeers());
+    const int kLeaderIdx = 2;
+    const int kSlowFollowerIdx = 0;
+    std::shared_ptr<RaftConsensus> leader;
+    ASSERT_OK(peers_->GetPeerByIdx(kLeaderIdx, &leader));
+    ASSERT_OK(leader->EmulateElection());
+    ASSERT_OK(leader->WaitUntilLeaderForTests(MonoDelta::FromSeconds(10)));
+
+    // Replicate an initial baseline entry so all peers are caught up and healthy.
+    OpIdPB baseline_op;
+    std::vector<scoped_refptr<ConsensusRound>> rounds;
+    REPLICATE_SEQUENCE_OF_MESSAGES(
+        1, kLeaderIdx, WAIT_FOR_ALL_REPLICAS, COMMIT_ONE_BY_ONE, &baseline_op, &rounds);
+    WaitForCommitIfNotAlreadyPresent(baseline_op, kSlowFollowerIdx, kLeaderIdx);
+
+    *out_term_before = leader->LeaderTerm();
+
+    // Arm the slow-transfer injector and replicate one entry. The leader commits it with peer-1
+    // while peer-0 times out on the first copy, receives the 0-op backoff probe (LMP mismatch),
+    // and then receives the delayed resend.
+    slow_state_.armed.store(true, std::memory_order_release);
+    OpIdPB slow_op;
+    scoped_refptr<ConsensusRound> slow_round;
+    ASSERT_OK(AppendDummyMessage(kLeaderIdx, &slow_round));
+    ASSERT_OK(WaitForReplicate(slow_round.get()));
+    slow_round->id().ToPB(&slow_op);
+
+    // Wait for slow_follower to catch up via the resend.
+    WaitForCommitIfNotAlreadyPresent(slow_op, kSlowFollowerIdx, kLeaderIdx);
+
+    *out_lmp_probes = slow_state_.lmp_mismatch_probes.load(std::memory_order_acquire);
+    *out_vote_requests = slow_state_.vote_requests_from_slow_peer.load(std::memory_order_acquire);
+    *out_term_after = leader->LeaderTerm();
+  }
+
+ protected:
+  std::unique_ptr<ThreadPool> slow_pool_;
+  SlowTransferState slow_state_;
+  std::vector<std::unique_ptr<consensus::RetryableRequests>> retryable_requests_;
+  bool saved_fd_ = false;
+  bool saved_backoff_ = true;
+  int32_t saved_hb_ms_ = 500;
+  double saved_missed_periods_ = 6.0;
+  int32_t saved_max_lmp_snoozes_ = 2;
+};
+
+// Reproduces the slow-entry timeout -> 0-op backoff probe -> LMP mismatch -> resend chain.
+// Snoozing the failure detector on the 0-op LMP probe prevents spurious follower pre-elections.
+TEST_F(RaftConsensusSlowTransferTest, SlowLargeEntryTimeoutAndBackoffProbeDoesNotTriggerElection) {
+  int lmp_probes = 0;
+  int vote_requests = 0;
+  int64_t term_before = 0;
+  int64_t term_after = 0;
+  ASSERT_NO_FATALS(RunSlowTransferScenario(
+      /* max_lmp_snoozes= */ 2, &lmp_probes, &vote_requests, &term_before, &term_after));
+
+  ASSERT_GE(lmp_probes, 1) << "Expected exponential backoff to send a 0-op LMP-mismatch probe";
+  ASSERT_EQ(vote_requests, 0)
+      << "Slow follower triggered a spurious pre-election despite 0-op LMP probe from leader";
+  ASSERT_EQ(term_after, term_before);
+}
+
+// Companion negative test: disabling LMP-mismatch snoozing reproduces the spurious pre-election.
+TEST_F(RaftConsensusSlowTransferTest, SlowLargeEntryTriggersElectionWhenLmpSnoozeDisabled) {
+  int lmp_probes = 0;
+  int vote_requests = 0;
+  int64_t term_before = 0;
+  int64_t term_after = 0;
+  ASSERT_NO_FATALS(RunSlowTransferScenario(
+      /* max_lmp_snoozes= */ -1, &lmp_probes, &vote_requests, &term_before, &term_after));
+
+  ASSERT_GE(lmp_probes, 1) << "Expected exponential backoff to send a 0-op LMP-mismatch probe";
+  ASSERT_GT(vote_requests, 0)
+      << "Expected slow follower to trigger a pre-election when LMP-mismatch snoozing is disabled";
+}
+
+// Shipped default ratio (6 * 50 ms = 300 ms election timeout, matching 6 * 500 ms = 3 s):
+// When the first non-empty update fails fast (e.g., follower write stop), the 0-op backoff probe
+// arrives within one heartbeat (~50 ms < 300 ms) and snoozes FD so a 280 ms resend completes
+// without triggering a pre-election.
+TEST_F(RaftConsensusSlowTransferTest,
+       DefaultTimeoutRatioFastFailBackoffProbeDoesNotTriggerElection) {
+  int lmp_probes = 0;
+  int vote_requests = 0;
+  int64_t term_before = 0;
+  int64_t term_after = 0;
+  ASSERT_NO_FATALS(RunSlowTransferScenario(
+      /* max_lmp_snoozes= */ 2, &lmp_probes, &vote_requests, &term_before, &term_after,
+      /* missed_heartbeat_periods= */ 6.0,
+      /* first_copy_timeout_ms= */ 0,
+      /* resend_delay_ms= */ 280));
+
+  ASSERT_GE(lmp_probes, 1) << "Expected exponential backoff to send a 0-op LMP-mismatch probe";
+  ASSERT_EQ(vote_requests, 0)
+      << "Fast-fail 0-op backoff probe arrived before 6x deadline and must prevent election";
+  ASSERT_EQ(term_after, term_before);
+}
+
+// Shipped default ratio boundary (6 * 50 ms = 300 ms election timeout == RPC timeout):
+// When a slow transfer blocks heartbeats past the election deadline before timing out, the
+// follower starts a pre-election before the retry heartbeat can deliver the 0-op probe. Under
+// default settings, preventing slow-transfer elections relies on keeping entries below the RPC
+// timeout (e.g., snapshot payload pruning) or setting election timeout > rpc_timeout + heartbeat.
+TEST_F(RaftConsensusSlowTransferTest, DefaultTimeoutRatioSlowTimeoutTriggersElectionBeforeProbe) {
+  int lmp_probes = 0;
+  int vote_requests = 0;
+  int64_t term_before = 0;
+  int64_t term_after = 0;
+  ASSERT_NO_FATALS(RunSlowTransferScenario(
+      /* max_lmp_snoozes= */ 2, &lmp_probes, &vote_requests, &term_before, &term_after,
+      /* missed_heartbeat_periods= */ 6.0,
+      /* first_copy_timeout_ms= */ 350,
+      /* resend_delay_ms= */ 50));
+
+  ASSERT_GE(lmp_probes, 1) << "Expected exponential backoff to send a 0-op LMP-mismatch probe";
+  ASSERT_GT(vote_requests, 0)
+      << "Under default 6x ratio, a slow RPC exceeding election timeout triggers pre-election "
+         "before the 0-op backoff probe arrives";
 }
 
 } // namespace yb::consensus
