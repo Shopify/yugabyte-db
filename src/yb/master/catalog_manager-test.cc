@@ -819,7 +819,9 @@ TEST(TestCatalogManager, PlaceReplicasWithoutPlacementBlocks) {
   auto candidates = ASSERT_RESULT(
       CatalogManager::BuildPlacementCandidates(MakePlacement(3), ts_descs, PeerMemberType::VOTER));
   consensus::RaftConfigPB config;
-  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table));
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table));
   // The three least loaded tservers of the placement.
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"1111", "2222", "3333"}));
   for (const auto& peer : config.peers()) {
@@ -839,7 +841,9 @@ TEST(TestCatalogManager, PlaceReplicasPerBlockMinimums) {
   auto candidates = ASSERT_RESULT(
       CatalogManager::BuildPlacementCandidates(placement, ts_descs, PeerMemberType::VOTER));
   consensus::RaftConfigPB config;
-  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table));
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table));
   // One replica per block, the least loaded tserver within the block.
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"a111", "b000", "c000"}));
 }
@@ -857,7 +861,9 @@ TEST(TestCatalogManager, PlaceReplicasBlockMaximumCapsLeftovers) {
   auto candidates = ASSERT_RESULT(
       CatalogManager::BuildPlacementCandidates(placement, ts_descs, PeerMemberType::VOTER));
   consensus::RaftConfigPB config;
-  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table));
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table));
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"a000", "b000", "b111"}));
 }
 
@@ -870,7 +876,9 @@ TEST(TestCatalogManager, PlaceReadReplicas) {
   auto candidates = ASSERT_RESULT(CatalogManager::BuildPlacementCandidates(
       MakePlacement(2, "rr"), ts_descs, PeerMemberType::OBSERVER));
   consensus::RaftConfigPB config;
-  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table));
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table));
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"r111", "r222"}));
   for (const auto& peer : config.peers()) {
     ASSERT_EQ(peer.member_type(), PeerMemberType::OBSERVER);
@@ -888,7 +896,9 @@ TEST(TestCatalogManager, PlaceReplicasExcludesOtherPlacementUuids) {
   ASSERT_EQ(candidates.all_allowed, (std::vector<bool>{true, false, false}));
   // Only the one live tserver is placed; the tablet starts under-replicated.
   consensus::RaftConfigPB config;
-  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table));
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table));
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"0000"}));
 }
 
@@ -902,8 +912,10 @@ TEST(TestCatalogManager, PlaceReplicasBlockWithTooFewTservers) {
   auto candidates = ASSERT_RESULT(
       CatalogManager::BuildPlacementCandidates(placement, ts_descs, PeerMemberType::VOTER));
   consensus::RaftConfigPB config;
+  std::vector<bool> selected(ts_descs.size(), false);
   // A block short of its minimum takes what it has; the tablet starts under-replicated.
-  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table));
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table));
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"a000", "b000"}));
 }
 
@@ -918,10 +930,53 @@ TEST(TestCatalogManager, PlaceReplicasOverlappingBlocksFail) {
   auto candidates = ASSERT_RESULT(
       CatalogManager::BuildPlacementCandidates(placement, ts_descs, PeerMemberType::VOTER));
   consensus::RaftConfigPB config;
-  auto status =
-      CatalogManager::SelectReplicasForPlacement(ts_descs, candidates, &config, &load.table);
+  std::vector<bool> selected(ts_descs.size(), false);
+  auto status = CatalogManager::SelectReplicasForPlacement(
+      ts_descs, candidates, &config, &selected, &load.table);
   ASSERT_TRUE(status.IsIllegalState()) << status;
   ASSERT_STR_CONTAINS(status.ToString(), "Not enough tablet servers");
+}
+
+TEST(TestCatalogManager, PlaceReplicasSkipsTserversOfEarlierPlacements) {
+  TSDescriptorVector ts_descs = {
+      SetupTS("a000", "a"), SetupTS("b000", "b"), SetupTS("c000", "c"), SetupTS("a111", "a")};
+  LoadState load;
+  ASSERT_OK(InitLoadState(ts_descs, {{"a111", 2}}, &load));
+  auto voters = ASSERT_RESULT(
+      CatalogManager::BuildPlacementCandidates(MakePlacement(3), ts_descs, PeerMemberType::VOTER));
+  // Without a placement uuid this placement covers the same tservers as the voters'.
+  auto observers = ASSERT_RESULT(CatalogManager::BuildPlacementCandidates(
+      MakePlacement(1), ts_descs, PeerMemberType::OBSERVER));
+  consensus::RaftConfigPB config;
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, voters, &config, &selected, &load.table));
+  // a000 is the least loaded tserver of the placement, but it already holds a voter.
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, observers, &config, &selected, &load.table));
+  ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"a000", "b000", "c000", "a111"}));
+  ASSERT_EQ(config.peers(3).member_type(), PeerMemberType::OBSERVER);
+}
+
+TEST(TestCatalogManager, PlaceReplicasOverlappingPlacementsFail) {
+  TSDescriptorVector ts_descs = {SetupTS("a000", "a"), SetupTS("b000", "b"), SetupTS("c000", "c")};
+  LoadState load;
+  ASSERT_OK(InitLoadState(ts_descs, {}, &load));
+  auto voters = ASSERT_RESULT(
+      CatalogManager::BuildPlacementCandidates(MakePlacement(3), ts_descs, PeerMemberType::VOTER));
+  auto observers = ASSERT_RESULT(CatalogManager::BuildPlacementCandidates(
+      MakePlacement(1), ts_descs, PeerMemberType::OBSERVER));
+  consensus::RaftConfigPB config;
+  std::vector<bool> selected(ts_descs.size(), false);
+  ASSERT_OK(CatalogManager::SelectReplicasForPlacement(
+      ts_descs, voters, &config, &selected, &load.table));
+  // Every tserver of the placement already holds a voter; a second peer for one of them would
+  // make an invalid Raft config.
+  auto status = CatalogManager::SelectReplicasForPlacement(
+      ts_descs, observers, &config, &selected, &load.table);
+  ASSERT_TRUE(status.IsIllegalState()) << status;
+  ASSERT_STR_CONTAINS(status.ToString(), "Not enough tablet servers");
+  ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"a000", "b000", "c000"}));
 }
 
 TEST(TestCatalogManager, PerTableLoadStateInitRequiresEveryTs) {
