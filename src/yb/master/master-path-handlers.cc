@@ -2109,7 +2109,7 @@ void MasterPathHandlers::HandleTablePage(const Webserver::WebRequest& req,
       }
       *output << "  <tr><td>Replication Info:</td><td>";
       auto replication_info = master_->catalog_manager()->GetTableReplicationInfo(
-          l->pb.replication_info(), tablespace_id);
+          l->pb.replication_info(), tablespace_id, l->pb.table_type());
       if (replication_info.ok()) {
         *output << "    <pre class=\"prettyprint\">"
                 << EscapeForHtmlToString(replication_info->DebugString()) << "</pre>";
@@ -2486,7 +2486,7 @@ void MasterPathHandlers::HandleTablePageJSON(const Webserver::WebRequest& req,
         jw.Uint64(GetPgsqlTablespaceOid(tablespace_id).get());
       }
       auto replication_info = master_->catalog_manager()->GetTableReplicationInfo(
-          l->pb.replication_info(), tablespace_id);
+          l->pb.replication_info(), tablespace_id, l->pb.table_type());
       jw.String("table_replication_info");
       if (replication_info.ok()) {
         jw.Protobuf(replication_info.get());

@@ -139,6 +139,11 @@ Status ValidateReplicationInfo(const ReplicationInfoPB& replication_info) {
     replicas_to_validate.push_back(&read_replicas[0]);
   }
 
+  // Non-voting blocks are checked on their own: they may overlap the voter blocks.
+  if (replication_info.has_non_voting_replicas()) {
+    replicas_to_validate.push_back(&replication_info.non_voting_replicas());
+  }
+
   for (const auto* replicas : replicas_to_validate) {
     if (replicas->num_replicas() <= 0) {
       return STATUS_FORMAT(Corruption, "Invalid num_replicas: $0", replicas->num_replicas());
@@ -223,7 +228,21 @@ Status TablespaceParser::ReadReplicaPlacementInfoFromJson(
       placement, placement_info, replication_info, ReplicaType::kReadOnly);
 }
 
-// Common function to parse the placement info from JSON for both live and read replica placements.
+Status TablespaceParser::NonVotingReplicaPlacementInfoFromJson(
+    const rapidjson::Document& placement,
+    ReplicationInfoPB& replication_info) {
+  // Only create the sub-message for a non-empty option: its presence is what marks a tablespace
+  // as having a non-voting placement.
+  if (placement.IsNull()) {
+    return Status::OK();
+  }
+
+  return PlacementInfoFromJson(
+      placement, replication_info.mutable_non_voting_replicas(), replication_info,
+      ReplicaType::kNonVoting);
+}
+
+// Common function to parse the placement info from JSON for all placement options.
 Status TablespaceParser::PlacementInfoFromJson(
     const rapidjson::Value& placement, PlacementInfoPB* placement_info,
     ReplicationInfoPB& replication_info, ReplicaType replica_type) {
@@ -250,6 +269,15 @@ Status TablespaceParser::PlacementInfoFromJson(
 
   // Parse the placement uuid.
   if (placement.HasMember("placement_uuid")) {
+    // Non-voting replicas always live on the live tservers. Reject the key whatever its value,
+    // including "", so no placement_uuid can ever reach the master for them.
+    if (replica_type == ReplicaType::kNonVoting) {
+      return STATUS_FORMAT(
+          Corruption,
+          "\"placement_uuid\" is not supported in $0: non-voting replicas are placed on the live "
+          "tservers.",
+          replica_type_str);
+    }
     if (!placement["placement_uuid"].IsString())
       return STATUS_FORMAT(
           Corruption,
@@ -371,11 +399,13 @@ Status TablespaceParser::PlacementInfoFromJson(
       }
       // Add zones until we have at least leader_preference zones.
       if (placement.HasMember("leader_preference")) {
-        if (replica_type != ReplicaType::kLive)
+        if (replica_type != ReplicaType::kLive) {
           return STATUS_FORMAT(
               Corruption,
-              "$0: leader_preference is not supported for read replicas.",
-              replica_type_str);
+              "$0: leader_preference is not supported for $1.",
+              replica_type_str,
+              replica_type == ReplicaType::kNonVoting ? "non-voting replicas" : "read replicas");
+        }
 
         if (!placement["leader_preference"].IsInt()) {
           return STATUS_FORMAT(
@@ -408,7 +438,10 @@ Status TablespaceParser::PlacementInfoFromJson(
 Result<ReplicationInfoPB> TablespaceParser::FromJson(
     const string& live_placement, const rapidjson::Document& live_placement_document,
     const string& read_replica_placement,
-    const rapidjson::Document& read_replica_placement_document, bool fail_on_validation_error) {
+    const rapidjson::Document& read_replica_placement_document,
+    const string& non_voting_replica_placement,
+    const rapidjson::Document& non_voting_replica_placement_document,
+    bool fail_on_validation_error) {
   ReplicationInfoPB replication_info;
   PlacementInfoPB* live_placement_info = replication_info.mutable_live_replicas();
   RETURN_NOT_OK(AppendPlacementDetails(
@@ -419,12 +452,21 @@ Result<ReplicationInfoPB> TablespaceParser::FromJson(
       ReadReplicaPlacementInfoFromJson(
           read_replica_placement_document, replication_info),
       ReplicaType::kReadOnly, read_replica_placement));
+  RETURN_NOT_OK(AppendPlacementDetails(
+      NonVotingReplicaPlacementInfoFromJson(
+          non_voting_replica_placement_document, replication_info),
+      ReplicaType::kNonVoting, non_voting_replica_placement));
 
   RETURN_NOT_OK(CheckStorageTierAllowed(
       replication_info.mutable_live_replicas(), ReplicaType::kLive, fail_on_validation_error));
   for (auto& read_replica : *replication_info.mutable_read_replicas()) {
     RETURN_NOT_OK(
         CheckStorageTierAllowed(&read_replica, ReplicaType::kReadOnly, fail_on_validation_error));
+  }
+  if (replication_info.has_non_voting_replicas()) {
+    RETURN_NOT_OK(CheckStorageTierAllowed(
+        replication_info.mutable_non_voting_replicas(), ReplicaType::kNonVoting,
+        fail_on_validation_error));
   }
 
   auto status = ValidateReplicationInfo(replication_info);
@@ -440,7 +482,7 @@ Result<ReplicationInfoPB> TablespaceParser::FromJson(
 
 Result<ReplicationInfoPB> TablespaceParser::FromString(
     const std::string& live_placement, const std::string& read_replica_placement,
-    bool fail_on_validation_error) {
+    const std::string& non_voting_replica_placement, bool fail_on_validation_error) {
   // Example value of placement:
   //   '{"num_replicas":3,
   //     "placement_blocks": [
@@ -451,6 +493,7 @@ Result<ReplicationInfoPB> TablespaceParser::FromString(
 
   rapidjson::Document live_placement_document;
   rapidjson::Document read_replica_placement_document;
+  rapidjson::Document non_voting_replica_placement_document;
   if (live_placement_document.Parse(live_placement.c_str()).HasParseError()) {
     return STATUS_FORMAT(
         Corruption, "JSON parsing of live placement option failed:\n$0",
@@ -468,25 +511,34 @@ Result<ReplicationInfoPB> TablespaceParser::FromString(
             read_replica_placement_document.GetParseError(),
             read_replica_placement_document.GetErrorOffset()));
   }
+  if (!non_voting_replica_placement.empty() &&
+      non_voting_replica_placement_document.Parse(
+          non_voting_replica_placement.c_str()).HasParseError()) {
+    return STATUS_FORMAT(
+        Corruption, "JSON parsing of non_voting_replica_placement option failed:\n$0",
+        FormatJsonParseError(
+            non_voting_replica_placement,
+            non_voting_replica_placement_document.GetParseError(),
+            non_voting_replica_placement_document.GetErrorOffset()));
+  }
   return FromJson(
       live_placement, live_placement_document, read_replica_placement,
-      read_replica_placement_document, fail_on_validation_error);
+      read_replica_placement_document, non_voting_replica_placement,
+      non_voting_replica_placement_document, fail_on_validation_error);
 }
 
 Result<ReplicationInfoPB> TablespaceParser::FromQLValue(
     const std::vector<std::string>& placements, bool fail_on_validation_error) {
-  // Today, only replica_placement and read_replica_placement are supported.
   if (placements.empty()) {
     return STATUS_FORMAT(Corruption, "Unexpected number of options: $0", placements.size());
   }
 
   const auto kReplicaPlacementPrefix = "replica_placement=";
   const auto kReadReplicaPlacementPrefix = "read_replica_placement=";
-  // Parse options, allowing replica_placement (live) and read_replica_placement (RR).
-  // We only validate and return the live replica placement here; callers that need the
-  // read-replica info should parse it separately from reloptions if needed.
+  const auto kNonVotingReplicaPlacementPrefix = "non_voting_replica_placement=";
   std::optional<string> live;
   std::optional<string> rr;
+  std::optional<string> non_voting;
   for (const auto& opt : placements) {
     if (opt.starts_with(kReplicaPlacementPrefix)) {
       if (live.has_value()) {
@@ -502,10 +554,17 @@ Result<ReplicationInfoPB> TablespaceParser::FromQLValue(
             "replica_placement option is supported via tablespaces.");
       }
       rr = opt;
+    } else if (opt.starts_with(kNonVotingReplicaPlacementPrefix)) {
+      if (non_voting.has_value()) {
+        return STATUS(
+            InvalidArgument, "duplicate non_voting_replica_placement option found");
+      }
+      non_voting = opt;
     } else {
       return STATUS_FORMAT(
           InvalidArgument,
-          "expected replica_placement or read_replica_placement option. Got $0",
+          "expected replica_placement, read_replica_placement or non_voting_replica_placement "
+          "option. Got $0",
           opt);
     }
   }
@@ -514,9 +573,11 @@ Result<ReplicationInfoPB> TablespaceParser::FromQLValue(
   }
   const auto live_replica_str = live->substr(strlen(kReplicaPlacementPrefix));
   const auto read_replica_str = rr ? rr->substr(strlen(kReadReplicaPlacementPrefix)) : "";
+  const auto non_voting_str =
+      non_voting ? non_voting->substr(strlen(kNonVotingReplicaPlacementPrefix)) : "";
 
-  ReplicationInfoPB replication_info = VERIFY_RESULT(
-      FromString(live_replica_str, read_replica_str, fail_on_validation_error));
+  ReplicationInfoPB replication_info = VERIFY_RESULT(FromString(
+      live_replica_str, read_replica_str, non_voting_str, fail_on_validation_error));
   return replication_info;
 }
 

@@ -96,6 +96,13 @@ Status MasterClusterHandler::SetClusterConfig(
 
   // TODO(bogdan): should this live here?
   const ReplicationInfoPB& replication_info = config.replication_info();
+  // SetPreferredZones edits the stored config in place and only touches affinitized leaders, so
+  // this is the only way the field could enter the cluster config.
+  if (replication_info.has_non_voting_replicas()) {
+    Status s = STATUS(InvalidArgument,
+        "non-voting replica placement is only supported through YSQL tablespaces");
+    return SetupError(resp->mutable_error(), MasterErrorPB::INVALID_CLUSTER_CONFIG, s);
+  }
   for (auto& read_replica : replication_info.read_replicas()) {
     Status s = CatalogManagerUtil::IsPlacementInfoValid(read_replica);
     if (!s.ok()) {

@@ -54,6 +54,28 @@ HINT:  See https://github.com/YugaByte/yugabyte-db/issues/6569. Click '+' on the
 As mentioned above, this is allowed only to maintain parity with PostgreSQL API and will not have any advantage in Yugabyte clusters.
 **Note:** YSQL will only check whether the placement policy is syntactically valid. If there are no TServers in the cloud/region/zones specified, the tablespace creation will NOT fail. However, associating tables/indexes with them will fail.
 
+### Non-voting replicas
+A tablespace can also ask for non-voting replicas (Raft observers) of its tables on the live tservers, in addition to the voters of `replica_placement`, with the `non_voting_replica_placement` option:
+
+```sql
+CREATE TABLESPACE ts_nv WITH (
+  replica_placement='{"num_replicas":3,"placement_blocks":[{"cloud":"c","region":"r","zone":"z0","min_num_replicas":1},{"cloud":"c","region":"r","zone":"z1","min_num_replicas":1},{"cloud":"c","region":"r","zone":"z2","min_num_replicas":1}]}',
+  non_voting_replica_placement='{"num_replicas":1,"placement_blocks":[{"cloud":"c","region":"r2","zone":"*","min_num_replicas":1}]}');
+```
+
+Rules:
+* It uses the same JSON as `read_replica_placement`: `num_replicas`, `placement_blocks` with `min_num_replicas`, `max_num_replicas` and wildcards, and `storage_tier`.
+* It requires `replica_placement` to be set.
+* It rejects `placement_uuid` (the replicas always go on the live tservers) and `leader_preference` (non-voters never lead).
+* It can be combined with `read_replica_placement`; the two are independent.
+* Its placement blocks may overlap the blocks of `replica_placement`.
+* `ALTER TABLESPACE ... SET (non_voting_replica_placement=...)` and `RESET (non_voting_replica_placement)` are supported.
+* It is only available through tablespaces: table-level replication info and the cluster config reject a non-voting placement.
+* Transaction status tables never get non-voting replicas, including the local status table of a tablespace that has them.
+* CREATE and ALTER TABLESPACE accept the option only once the `yb_enable_non_voting_replica_placement` AutoFlag is promoted, that is, after the cluster upgrade is finalized.
+
+See [Non-voting replicas](docdb-non-voting-replicas.md) for how the master handles the placement.
+
 ## Creating Tables/Indexes in Tablespaces
 While creating tables/indexes, they can be easily associated with a corresponding tablespace. This will dictate the replication factor of the table/index and how the replicas of the table/index will be spread across cloud/region/zones.
 

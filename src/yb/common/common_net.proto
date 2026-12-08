@@ -72,4 +72,10 @@ message ReplicationInfoPB {
   repeated PlacementInfoPB read_replicas = 2;
   repeated CloudInfoPB affinitized_leaders = 3;
   repeated CloudInfoListPB multi_affinitized_leaders = 4;
+
+  // Non-voting replicas (OBSERVERs) co-located on the live tservers. Resolved against the live
+  // tservers by placement block only, so placement_uuid is never set. Accepted only from YSQL
+  // tablespaces; table-level and cluster-level replication info reject it. Present only when the
+  // tablespace has a non-voting placement.
+  optional PlacementInfoPB non_voting_replicas = 5;
 }

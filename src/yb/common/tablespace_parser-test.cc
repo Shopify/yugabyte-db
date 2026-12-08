@@ -289,7 +289,8 @@ TEST(TablespaceParserTest, InvalidTablespaceOptionFails) {
   ASSERT_NOK(result);
   ASSERT_STR_CONTAINS(
       result.status().message().ToBuffer(),
-      "expected replica_placement or read_replica_placement option. Got invalid_option=value");
+      "expected replica_placement, read_replica_placement or non_voting_replica_placement option. "
+      "Got invalid_option=value");
 }
 
 TEST(TablespaceParserTest, ReadReplicaPlacementParsingErrors) {
@@ -515,7 +516,7 @@ TEST(TablespaceParserTest, ReadReplicaPlacementParsingErrors) {
 
   for (const auto& invalid_case : invalid_cases) {
     SCOPED_TRACE(invalid_case.name);
-    auto result = TablespaceParser::FromString(kLivePlacement, invalid_case.read_replica_json);
+    auto result = TablespaceParser::FromString(kLivePlacement, invalid_case.read_replica_json, "");
     ASSERT_NOK_STR_CONTAINS(result, invalid_case.expected_error);
   }
 
@@ -608,7 +609,7 @@ TEST(TablespaceParserTest, ReadReplicaPlacementParsingErrors) {
 
   for (const auto& valid_case : valid_cases) {
     SCOPED_TRACE(valid_case.name);
-    auto result = TablespaceParser::FromString(kLivePlacement, valid_case.read_replica_json);
+    auto result = TablespaceParser::FromString(kLivePlacement, valid_case.read_replica_json, "");
     ASSERT_OK(result);
   }
 }
@@ -633,7 +634,7 @@ TEST(TablespaceParserTest, MaxNumReplicasParsing) {
   })";
 
   const auto replication_info =
-      ASSERT_RESULT(TablespaceParser::FromString(live_placement, read_placement));
+      ASSERT_RESULT(TablespaceParser::FromString(live_placement, read_placement, ""));
   const auto& live = replication_info.live_replicas();
   ASSERT_EQ(live.placement_blocks(0).max_num_replicas(), 2);
   ASSERT_FALSE(live.placement_blocks(1).has_max_num_replicas());
@@ -678,14 +679,14 @@ TEST(TablespaceParserTest, MaxNumReplicasValidation) {
   };
 
   for (const auto& [placement, expected_error] : invalid_placements) {
-    ASSERT_NOK_STR_CONTAINS(TablespaceParser::FromString(placement, ""), expected_error);
+    ASSERT_NOK_STR_CONTAINS(TablespaceParser::FromString(placement, "", ""), expected_error);
   }
 
   ASSERT_OK(TablespaceParser::FromString(
       R"({"num_replicas":1,"placement_blocks":[
         {"cloud":"c","region":"r","zone":"z","min_num_replicas":1,
          "max_num_replicas":2}]})",
-      ""));
+      "", ""));
 }
 
 // Test the tablespace preferred zone info parsing.
@@ -843,7 +844,7 @@ TEST(TablespaceParserTest, FromStringPopulatesReplicas) {
               "{\"cloud\":\"c1\",\"region\":\"r1\",\"zone\":\"z1\",\"min_num_replicas\":1}]}";
 
     auto replication_info = ASSERT_RESULT(
-        TablespaceParser::FromString(live_placement_json, read_replica_placement_json, true));
+        TablespaceParser::FromString(live_placement_json, read_replica_placement_json, "", true));
 
     const auto& live_replicas = replication_info.live_replicas();
     ASSERT_EQ(live_replicas.num_replicas(), 1);
@@ -881,7 +882,7 @@ TEST(TablespaceParserTest, StorageTierParsing) {
         "{\"num_replicas\":1,\"storage_tier\":\"" + tier + "\",\"placement_blocks\":["
         "{\"cloud\":\"c1\",\"region\":\"r1\",\"zone\":\"z1\",\"min_num_replicas\":1}]}";
     auto replication_info =
-        ASSERT_RESULT(TablespaceParser::FromString(live_placement_json, ""));
+        ASSERT_RESULT(TablespaceParser::FromString(live_placement_json, "", ""));
     ASSERT_TRUE(replication_info.live_replicas().has_storage_tier());
     ASSERT_EQ(replication_info.live_replicas().storage_tier(), tier);
   }
@@ -890,7 +891,7 @@ TEST(TablespaceParserTest, StorageTierParsing) {
     const string unknown_tier_json =
         "{\"num_replicas\":1,\"storage_tier\":\"nvme-archive\",\"placement_blocks\":["
         "{\"cloud\":\"c1\",\"region\":\"r1\",\"zone\":\"z1\",\"min_num_replicas\":1}]}";
-    auto result = TablespaceParser::FromString(unknown_tier_json, "");
+    auto result = TablespaceParser::FromString(unknown_tier_json, "", "");
     ASSERT_NOK_STR_CONTAINS(
         result,
         "Invalid \"storage_tier\" value \"nvme-archive\" in replica_placement. "
@@ -902,7 +903,7 @@ TEST(TablespaceParserTest, StorageTierParsing) {
         "{\"num_replicas\":1,\"placement_blocks\":["
         "{\"cloud\":\"c1\",\"region\":\"r1\",\"zone\":\"z1\",\"min_num_replicas\":1}]}";
     auto replication_info =
-        ASSERT_RESULT(TablespaceParser::FromString(live_placement_json, ""));
+        ASSERT_RESULT(TablespaceParser::FromString(live_placement_json, "", ""));
     ASSERT_FALSE(replication_info.live_replicas().has_storage_tier());
   }
 
@@ -910,7 +911,7 @@ TEST(TablespaceParserTest, StorageTierParsing) {
     const string invalid_type_json =
         "{\"num_replicas\":1,\"storage_tier\":1,\"placement_blocks\":["
         "{\"cloud\":\"c1\",\"region\":\"r1\",\"zone\":\"z1\",\"min_num_replicas\":1}]}";
-    auto result = TablespaceParser::FromString(invalid_type_json, "");
+    auto result = TablespaceParser::FromString(invalid_type_json, "", "");
     ASSERT_NOK_STR_CONTAINS(
         result, "Invalid type for \"storage_tier\" field in replica_placement. Expected string, "
                 "got number");
@@ -920,7 +921,7 @@ TEST(TablespaceParserTest, StorageTierParsing) {
     const string empty_value_json =
         "{\"num_replicas\":1,\"storage_tier\":\"\",\"placement_blocks\":["
         "{\"cloud\":\"c1\",\"region\":\"r1\",\"zone\":\"z1\",\"min_num_replicas\":1}]}";
-    auto result = TablespaceParser::FromString(empty_value_json, "");
+    auto result = TablespaceParser::FromString(empty_value_json, "", "");
     ASSERT_NOK_STR_CONTAINS(
         result, "\"storage_tier\" field in replica_placement cannot be empty");
   }
@@ -934,7 +935,7 @@ TEST(TablespaceParserTest, StorageTierParsing) {
         "{\"num_replicas\":1,\"storage_tier\":\"hdd\",\"placement_blocks\":["
         "{\"cloud\":\"c1\",\"region\":\"r2\",\"zone\":\"z2\",\"min_num_replicas\":1}]}";
     auto replication_info = ASSERT_RESULT(
-        TablespaceParser::FromString(live_placement_json, read_replica_placement_json));
+        TablespaceParser::FromString(live_placement_json, read_replica_placement_json, ""));
     ASSERT_EQ(replication_info.live_replicas().storage_tier(), "ssd");
     ASSERT_EQ(replication_info.read_replicas_size(), 1);
     ASSERT_EQ(replication_info.read_replicas(0).storage_tier(), "hdd");
@@ -954,19 +955,253 @@ TEST(TablespaceParserTest, StorageTierRequiresTieredStorage) {
   const string tiered_read_replica_json =
       "{\"num_replicas\":1,\"storage_tier\":\"ssd\"," + kBlocks + "}";
 
-  auto live_result = TablespaceParser::FromString(tiered_live_json, "");
+  auto live_result = TablespaceParser::FromString(tiered_live_json, "", "");
   ASSERT_NOK_STR_CONTAINS(live_result, "enable_tiered_storage");
 
   auto read_replica_result =
-      TablespaceParser::FromString(plain_live_json, tiered_read_replica_json);
+      TablespaceParser::FromString(plain_live_json, tiered_read_replica_json, "");
   ASSERT_NOK_STR_CONTAINS(read_replica_result, "enable_tiered_storage");
 
   auto replication_info = ASSERT_RESULT(TablespaceParser::FromString(
-      tiered_live_json, tiered_read_replica_json, false /* fail_on_validation_error */));
+      tiered_live_json, tiered_read_replica_json, "", false /* fail_on_validation_error */));
   ASSERT_FALSE(replication_info.live_replicas().has_storage_tier());
   ASSERT_EQ(replication_info.live_replicas().num_replicas(), 1);
   ASSERT_EQ(replication_info.read_replicas_size(), 1);
   ASSERT_FALSE(replication_info.read_replicas(0).has_storage_tier());
+}
+
+namespace {
+
+constexpr const char* kNonVotingLivePlacement =
+    "{\"num_replicas\":3,\"placement_blocks\":["
+    "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1},"
+    "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z1\",\"min_num_replicas\":1},"
+    "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z2\",\"min_num_replicas\":1}]}";
+
+}  // namespace
+
+// The option parses into non_voting_replicas with the same grammar as the other placements, and
+// is independent of read_replica_placement.
+TEST(TablespaceParserTest, NonVotingReplicaPlacementParsing) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+  // Blocks overlapping the voter blocks, a wildcard zone, a max field and a storage tier.
+  const string non_voting_json =
+      "{\"num_replicas\":3,\"storage_tier\":\"hdd\",\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1,"
+      "\"max_num_replicas\":2},"
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z1\",\"min_num_replicas\":1,"
+      "\"max_num_replicas\":1}]}";
+  auto replication_info = ASSERT_RESULT(
+      TablespaceParser::FromString(kNonVotingLivePlacement, "", non_voting_json));
+  ASSERT_TRUE(replication_info.has_non_voting_replicas());
+  ASSERT_EQ(replication_info.read_replicas_size(), 0);
+  ASSERT_EQ(replication_info.multi_affinitized_leaders_size(), 0);
+  const auto& non_voting = replication_info.non_voting_replicas();
+  ASSERT_EQ(non_voting.num_replicas(), 3);
+  ASSERT_FALSE(non_voting.has_placement_uuid());
+  ASSERT_EQ(non_voting.storage_tier(), "hdd");
+  ASSERT_EQ(non_voting.placement_blocks_size(), 2);
+  ASSERT_EQ(non_voting.placement_blocks(0).cloud_info().placement_zone(), "z0");
+  ASSERT_EQ(non_voting.placement_blocks(0).min_num_replicas(), 1);
+  ASSERT_EQ(non_voting.placement_blocks(0).max_num_replicas(), 2);
+  ASSERT_EQ(non_voting.placement_blocks(1).cloud_info().placement_zone(), "z1");
+  ASSERT_EQ(non_voting.placement_blocks(1).max_num_replicas(), 1);
+  ASSERT_EQ(replication_info.live_replicas().num_replicas(), 3);
+
+  const string wildcard_json =
+      "{\"num_replicas\":2,\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r2\",\"zone\":\"*\",\"min_num_replicas\":1},"
+      "{\"cloud\":\"c\",\"region\":\"*\",\"zone\":\"*\",\"min_num_replicas\":1}]}";
+  const string read_replica_json =
+      "{\"num_replicas\":1,\"placement_uuid\":\"rr\",\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r3\",\"zone\":\"z0\",\"min_num_replicas\":1}]}";
+  replication_info = ASSERT_RESULT(TablespaceParser::FromString(
+      kNonVotingLivePlacement, read_replica_json, wildcard_json));
+  ASSERT_EQ(replication_info.read_replicas_size(), 1);
+  ASSERT_EQ(replication_info.read_replicas(0).placement_uuid(), "rr");
+  ASSERT_EQ(replication_info.read_replicas(0).placement_blocks(0).cloud_info().placement_region(),
+            "r3");
+  const auto& wildcard = replication_info.non_voting_replicas();
+  ASSERT_EQ(wildcard.num_replicas(), 2);
+  ASSERT_FALSE(wildcard.has_placement_uuid());
+  ASSERT_EQ(wildcard.placement_blocks_size(), 2);
+  ASSERT_EQ(wildcard.placement_blocks(0).cloud_info().placement_region(), "r2");
+  ASSERT_FALSE(wildcard.placement_blocks(0).cloud_info().has_placement_zone());
+  ASSERT_FALSE(wildcard.placement_blocks(1).cloud_info().has_placement_region());
+  ASSERT_FALSE(wildcard.placement_blocks(1).cloud_info().has_placement_zone());
+
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromString(kNonVotingLivePlacement, "", "{\"num_replicas\":"),
+      "JSON parsing of non_voting_replica_placement option failed");
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromString(kNonVotingLivePlacement, "", "{\"placement_blocks\":[]}"),
+      "Invalid or missing \"num_replicas\" field in the non_voting_replica_placement option");
+}
+
+// Without the option there is no non_voting_replicas sub-message at all: its presence marks a
+// tablespace as having a non-voting placement, and a tablespace without the option must parse
+// exactly as it did before the option existed.
+TEST(TablespaceParserTest, NonVotingReplicaPlacementAbsent) {
+  const string read_replica_json =
+      "{\"num_replicas\":1,\"placement_uuid\":\"rr\",\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r3\",\"zone\":\"z0\",\"min_num_replicas\":1}]}";
+  for (const auto& rr : {string(""), read_replica_json}) {
+    SCOPED_TRACE("read_replica_placement='" + rr + "'");
+    auto from_string =
+        ASSERT_RESULT(TablespaceParser::FromString(kNonVotingLivePlacement, rr, ""));
+    ASSERT_FALSE(from_string.has_non_voting_replicas());
+
+    vector<string> options = {string("replica_placement=") + kNonVotingLivePlacement};
+    if (!rr.empty()) {
+      options.push_back("read_replica_placement=" + rr);
+    }
+    auto from_ql_value = ASSERT_RESULT(TablespaceParser::FromQLValue(options));
+    ASSERT_FALSE(from_ql_value.has_non_voting_replicas());
+    ASSERT_EQ(from_ql_value.SerializeAsString(), from_string.SerializeAsString());
+
+    // An empty option value is the same as no option.
+    options.push_back("non_voting_replica_placement=");
+    from_ql_value = ASSERT_RESULT(TablespaceParser::FromQLValue(options));
+    ASSERT_FALSE(from_ql_value.has_non_voting_replicas());
+    ASSERT_EQ(from_ql_value.SerializeAsString(), from_string.SerializeAsString());
+  }
+}
+
+// Non-voting replicas are placed on the live tservers and never lead, so the option rejects
+// placement_uuid (whatever its value) and leader_preference, naming itself in the error.
+TEST(TablespaceParserTest, NonVotingReplicaPlacementRejectsUuidAndLeaderPreference) {
+  for (const auto& uuid : {string("\"live\""), string("\"\""), string("1")}) {
+    SCOPED_TRACE("placement_uuid=" + uuid);
+    const string json =
+        "{\"num_replicas\":1,\"placement_uuid\":" + uuid + ",\"placement_blocks\":["
+        "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1}]}";
+    ASSERT_NOK_STR_CONTAINS(
+        TablespaceParser::FromString(kNonVotingLivePlacement, "", json),
+        "\"placement_uuid\" is not supported in non_voting_replica_placement");
+  }
+
+  const string leader_preference_json =
+      "{\"num_replicas\":1,\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1,"
+      "\"leader_preference\":1}]}";
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromString(kNonVotingLivePlacement, "", leader_preference_json),
+      "non_voting_replica_placement: leader_preference is not supported for non-voting replicas.");
+  // The read replica wording is unchanged.
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromString(kNonVotingLivePlacement, leader_preference_json, ""),
+      "read_replica_placement: leader_preference is not supported for read replicas.");
+}
+
+// The non-voting placement is validated like a read replica placement, on its own: overlapping
+// the voter blocks is fine, but its own fields must be consistent.
+TEST(TablespaceParserTest, NonVotingReplicaPlacementValidation) {
+  struct Case {
+    string json;
+    string expected_error;
+  };
+  const vector<Case> invalid_cases = {
+      {"{\"num_replicas\":0}", "Invalid num_replicas: 0"},
+      {"{\"num_replicas\":-1}", "Invalid num_replicas: -1"},
+      {"{\"num_replicas\":1,\"placement_blocks\":["
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1},"
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z1\",\"min_num_replicas\":1}]}",
+       "Sum of min_num_replicas fields (2) exceeds the total replication factor"},
+      {"{\"num_replicas\":1,\"placement_blocks\":["
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":0}]}",
+       "min_num_replicas (0) must be > 0"},
+      {"{\"num_replicas\":3,\"placement_blocks\":["
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1,"
+       "\"max_num_replicas\":1}]}",
+       "Sum of effective max_num_replicas fields (1) is less than the total replication factor"},
+      {"{\"num_replicas\":2,\"placement_blocks\":["
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":2,"
+       "\"max_num_replicas\":1}]}",
+       "max_num_replicas (1) must be greater than or equal to min_num_replicas (2)"},
+      {"{\"num_replicas\":2,\"placement_blocks\":["
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1},"
+       "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1}]}",
+       "Duplicate placement block found"},
+  };
+  for (const auto& invalid_case : invalid_cases) {
+    SCOPED_TRACE(invalid_case.json);
+    ASSERT_NOK_STR_CONTAINS(
+        TablespaceParser::FromString(kNonVotingLivePlacement, "", invalid_case.json),
+        invalid_case.expected_error);
+    // The master's read path keeps the placement and only logs the failure.
+    ASSERT_OK(TablespaceParser::FromString(
+        kNonVotingLivePlacement, "", invalid_case.json, false /* fail_on_validation_error */));
+  }
+
+  // The same blocks as the voters, and more non-voters than voters.
+  const string overlapping_json =
+      "{\"num_replicas\":5,\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1},"
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z1\",\"min_num_replicas\":1},"
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z2\",\"min_num_replicas\":1}]}";
+  ASSERT_OK(TablespaceParser::FromString(kNonVotingLivePlacement, "", overlapping_json));
+}
+
+TEST(TablespaceParserTest, DuplicateNonVotingReplicaPlacementOptionsFail) {
+  const string non_voting_option =
+      "non_voting_replica_placement={\"num_replicas\":1}";
+  const string live_option = string("replica_placement=") + kNonVotingLivePlacement;
+  vector<string> options = {live_option, non_voting_option, non_voting_option};
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromQLValue(options),
+      "duplicate non_voting_replica_placement option found");
+}
+
+// FromQLValue, the master's read path for pg_tablespace rows, gives the same result as FromString
+// on the option values, in any option order. The option alone, without replica_placement, fails.
+TEST(TablespaceParserTest, NonVotingReplicaPlacementFromQLValue) {
+  const string read_replica_json =
+      "{\"num_replicas\":1,\"placement_uuid\":\"rr\",\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r3\",\"zone\":\"z0\",\"min_num_replicas\":1}]}";
+  const string non_voting_json =
+      "{\"num_replicas\":2,\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r2\",\"zone\":\"*\",\"min_num_replicas\":2}]}";
+  const auto expected = ASSERT_RESULT(
+      TablespaceParser::FromString(kNonVotingLivePlacement, read_replica_json, non_voting_json));
+  ASSERT_TRUE(expected.has_non_voting_replicas());
+
+  const string live_option = string("replica_placement=") + kNonVotingLivePlacement;
+  const string rr_option = "read_replica_placement=" + read_replica_json;
+  const string non_voting_option = "non_voting_replica_placement=" + non_voting_json;
+  for (const auto& options : {vector<string>{live_option, rr_option, non_voting_option},
+                              vector<string>{non_voting_option, live_option, rr_option}}) {
+    auto replication_info = ASSERT_RESULT(TablespaceParser::FromQLValue(options));
+    ASSERT_EQ(replication_info.SerializeAsString(), expected.SerializeAsString());
+    replication_info = ASSERT_RESULT(
+        TablespaceParser::FromQLValue(options, false /* fail_on_validation_error */));
+    ASSERT_EQ(replication_info.SerializeAsString(), expected.SerializeAsString());
+  }
+
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromQLValue({non_voting_option}),
+      "replica_placement (live) option not found");
+}
+
+// storage_tier in the option follows the same rule as in the other placements.
+TEST(TablespaceParserTest, NonVotingReplicaStorageTierRequiresTieredStorage) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = false;
+  const string tiered_json =
+      "{\"num_replicas\":1,\"storage_tier\":\"hdd\",\"placement_blocks\":["
+      "{\"cloud\":\"c\",\"region\":\"r\",\"zone\":\"z0\",\"min_num_replicas\":1}]}";
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromString(kNonVotingLivePlacement, "", tiered_json),
+      "\"storage_tier\" in non_voting_replica_placement requires tiered storage");
+  auto replication_info = ASSERT_RESULT(TablespaceParser::FromString(
+      kNonVotingLivePlacement, "", tiered_json, false /* fail_on_validation_error */));
+  ASSERT_TRUE(replication_info.has_non_voting_replicas());
+  ASSERT_FALSE(replication_info.non_voting_replicas().has_storage_tier());
+  ASSERT_EQ(replication_info.non_voting_replicas().num_replicas(), 1);
+
+  const string invalid_tier_json =
+      "{\"num_replicas\":1,\"storage_tier\":\"tape\"}";
+  ASSERT_NOK_STR_CONTAINS(
+      TablespaceParser::FromString(kNonVotingLivePlacement, "", invalid_tier_json),
+      "Invalid \"storage_tier\" value \"tape\" in non_voting_replica_placement");
 }
 
 } // namespace yb

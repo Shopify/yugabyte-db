@@ -106,6 +106,15 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_colocated_tables_with_tablespaces,
 // Replaced by the AutoFlag above.
 DEPRECATE_FLAG(bool, ysql_enable_colocated_tables_with_tablespaces, "11_2026");
 
+// Checked only by the postgres backend, on CREATE and ALTER TABLESPACE. kLocalPersisted: an older
+// master skips a tablespace that carries the option, so the option must not be accepted before the
+// upgrade is finalized, and a cluster that has used it can't be rolled back.
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_non_voting_replica_placement,
+    kLocalPersisted, false, true,
+    "Accept the non_voting_replica_placement option in CREATE TABLESPACE and ALTER TABLESPACE. "
+    "The option places non-voting replicas (observers) of the tablespace's tables on the live "
+    "tservers.");
+
 DEFINE_NON_RUNTIME_bool(ysql_enable_pg_per_database_oid_allocator, true,
     "If true, enable per-database PG new object identifier allocator.");
 TAG_FLAG(ysql_enable_pg_per_database_oid_allocator, advanced);

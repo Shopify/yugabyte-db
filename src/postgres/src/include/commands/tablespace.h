@@ -52,6 +52,7 @@ typedef struct YBTableSpaceOpts
 	int32		vl_len_;		/* varlena header (do not touch directly!) */
 	int			placement_offset;
 	int			read_replica_placement_offset;
+	int			non_voting_replica_placement_offset;
 } YBTableSpaceOpts;
 
 extern Oid	CreateTableSpace(CreateTableSpaceStmt *stmt);
@@ -77,7 +78,8 @@ extern const char *tblspc_identify(uint8 info);
 
 /* YB */
 extern void validatePlacementConfigurations(const char *live_placement,
-											const char *read_replica_placement);
+											const char *read_replica_placement,
+											const char *non_voting_replica_placement);
 extern void yb_get_tablespace_options(Datum **options, int *num_options,
 									  Oid spc_oid);
 extern void yb_validate_tablespace_placement_options(Datum reloptions,

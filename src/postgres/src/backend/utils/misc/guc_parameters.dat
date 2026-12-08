@@ -4421,6 +4421,13 @@
   check_hook => 'check_yb_enable_new_relation_fastpath_write_in_txn_blocks',
 },
 
+{ name => 'yb_enable_non_voting_replica_placement', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Accept the non_voting_replica_placement option in CREATE and ALTER TABLESPACE.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_non_voting_replica_placement',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_nop_alter_role_optimization', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'Enable nop alter role statement optimization to avoid catalog version increment if the alter role statement does not involve any change.',
   flags => 'GUC_NOT_IN_SAMPLE',

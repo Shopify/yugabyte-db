@@ -2221,9 +2221,10 @@ bool YBCIsDdlTransactionBlockEnabled() {
 //------------------------------------------------------------------------------------------------
 YbcStatus YBCPgValidatePlacements(
     const char *live_placement_info, const char *read_replica_placement_info,
-    bool check_satisfiable) {
+    const char *non_voting_placement_info, bool check_satisfiable) {
   return ToYBCStatus(pgapi->ValidatePlacements(
-      live_placement_info, read_replica_placement_info, check_satisfiable));
+      live_placement_info, read_replica_placement_info, non_voting_placement_info,
+      check_satisfiable));
 }
 
 // Referential Integrity Caching

@@ -93,6 +93,7 @@ Result<ReplicationInfoPB> CatalogManagerUtil::GetTableReplicationInfo(
     const std::shared_ptr<const YsqlTablespaceManager>
         tablespace_manager,
     const ReplicationInfoPB& cluster_replication_info) {
+  const auto table_type = table->GetTableType();
   {
     auto table_lock = table->LockForRead();
     // Check that the replication info is present and is valid (could be set to invalid null value
@@ -101,6 +102,7 @@ Result<ReplicationInfoPB> CatalogManagerUtil::GetTableReplicationInfo(
     if (IsReplicationInfoSet(replication_info)) {
       VLOG(3) << "Returning table replication info obtained from SysTablesEntryPB: "
               << replication_info.ShortDebugString() << " for table " << table->id();
+      ClearNonVotingReplicasForTableType(table_type, &replication_info);
       return replication_info;
     }
   }
@@ -111,13 +113,23 @@ Result<ReplicationInfoPB> CatalogManagerUtil::GetTableReplicationInfo(
     if (repl_info_opt) {
       VLOG(3) << "Returning table replication info obtained from pg_tablespace: "
               << repl_info_opt->ShortDebugString() << " for table " << table->id();
+      ClearNonVotingReplicasForTableType(table_type, &*repl_info_opt);
       return *repl_info_opt;
     }
   }
 
   VLOG(3) << "Returning table replication info obtained from cluster config: "
           << cluster_replication_info.ShortDebugString() << " for table " << table->id();
-  return cluster_replication_info;
+  ReplicationInfoPB replication_info = cluster_replication_info;
+  ClearNonVotingReplicasForTableType(table_type, &replication_info);
+  return replication_info;
+}
+
+void CatalogManagerUtil::ClearNonVotingReplicasForTableType(
+    TableType table_type, ReplicationInfoPB* replication_info) {
+  if (table_type == TRANSACTION_STATUS_TABLE_TYPE) {
+    replication_info->clear_non_voting_replicas();
+  }
 }
 
 Status CatalogManagerUtil::AreLeadersOnPreferredOnly(

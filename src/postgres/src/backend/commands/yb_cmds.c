@@ -2274,10 +2274,12 @@ YbBackfillIndexResultDesc(YbBackfillIndexStmt *stmt)
 void
 YBCValidatePlacements(const char *live_placement_info,
 					  const char *read_replica_placement_info,
+					  const char *non_voting_placement_info,
 					  bool check_satisfiable)
 {
 	HandleYBStatus(YBCPgValidatePlacements(live_placement_info,
 										   read_replica_placement_info,
+										   non_voting_placement_info,
 										   check_satisfiable));
 }
 

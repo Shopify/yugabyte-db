@@ -1840,6 +1840,8 @@ class SnapshotInfo : public RefCountedThreadSafe<SnapshotInfo>,
   DISALLOW_COPY_AND_ASSIGN(SnapshotInfo);
 };
 
+// A present non_voting_replicas counts as set whatever it holds, so that a table-level or
+// cluster-level request carrying only that field is rejected rather than ignored.
 bool IsReplicationInfoSet(const ReplicationInfoPB& replication_info);
 
 // Instantiates a new tablet without any write locks or starting mutation.

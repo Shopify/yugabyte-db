@@ -1458,10 +1458,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       CoarseTimePoint deadline);
 
   // Returns 'table_replication_info' itself if set. Else looks up placement info for its
-  // 'tablespace_id'. If neither is set, returns the cluster level replication info.
+  // 'tablespace_id'. If neither is set, returns the cluster level replication info. The result is
+  // passed through CatalogManagerUtil::ClearNonVotingReplicasForTableType for 'table_type'.
   Result<ReplicationInfoPB> GetTableReplicationInfo(
       const ReplicationInfoPB& table_replication_info,
-      const TablespaceId& tablespace_id) override;
+      const TablespaceId& tablespace_id, TableType table_type) override;
 
   ReplicationInfoPB GetTableReplicationInfoWithDefault(const TableInfoPtr& table) const override;
 

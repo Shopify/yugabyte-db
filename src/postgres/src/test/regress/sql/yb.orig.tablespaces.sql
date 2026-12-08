@@ -493,6 +493,50 @@ CREATE TABLE storage_tier_rr_tab (i int) TABLESPACE storage_tier_rr_ts;
 DROP TABLE storage_tier_rr_tab;
 DROP TABLESPACE storage_tier_rr_ts;
 
+-- Test non_voting_replica_placement
+SHOW yb_enable_non_voting_replica_placement;
+-- Same grammar as read_replica_placement; blocks may overlap the voter blocks, and wildcards and
+-- max_num_replicas are allowed.
+CREATE TABLESPACE nv_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":2, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1,"max_num_replicas":1},{"cloud":"cloud1","region":"region2","zone":"zone1","min_num_replicas":1}]}');
+SELECT spcoptions FROM pg_tablespace WHERE spcname = 'nv_ts';
+CREATE TABLESPACE nv_wildcard_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"*","zone":"*","min_num_replicas":1}]}');
+-- Tables can be created in the tablespace.
+CREATE TABLE nv_tab (i int) TABLESPACE nv_wildcard_ts;
+DROP TABLE nv_tab;
+DROP TABLESPACE nv_wildcard_ts;
+-- It coexists with read_replica_placement.
+CREATE TABLESPACE nv_rr_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', read_replica_placement='{"num_replicas":1, "placement_uuid":"rr", "placement_blocks":[{"cloud":"cloud2","region":"region2","zone":"zone2","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud2","region":"region2","zone":"zone2","min_num_replicas":1}]}');
+SELECT spcoptions FROM pg_tablespace WHERE spcname = 'nv_rr_ts';
+DROP TABLESPACE nv_rr_ts;
+-- It requires replica_placement.
+CREATE TABLESPACE nv_fail_ts WITH (non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}');
+-- placement_uuid is rejected, whatever its value.
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_uuid":"live", "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}');
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_uuid":"", "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}');
+-- leader_preference is rejected.
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1,"leader_preference":1}]}');
+-- Invalid values.
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[');
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":0}');
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1},{"cloud":"cloud1","region":"region1","zone":"zone2","min_num_replicas":1}]}');
+-- The option can be given only once.
+CREATE TABLESPACE nv_fail_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}', non_voting_replica_placement='{"num_replicas":1}', non_voting_replica_placement='{"num_replicas":1}');
+SELECT COUNT(*) FROM pg_tablespace WHERE spcname = 'nv_fail_ts';
+-- ALTER TABLESPACE SET and RESET.
+CREATE TABLESPACE nv_alter_ts WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}');
+ALTER TABLESPACE nv_alter_ts SET (non_voting_replica_placement='{"num_replicas":1, "placement_uuid":"live"}');
+ALTER TABLESPACE nv_alter_ts SET (non_voting_replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"region1","zone":"zone1","min_num_replicas":1}]}');
+SELECT spcoptions FROM pg_tablespace WHERE spcname = 'nv_alter_ts';
+ALTER TABLESPACE nv_alter_ts SET (non_voting_replica_placement='{"num_replicas":2}');
+SELECT spcoptions FROM pg_tablespace WHERE spcname = 'nv_alter_ts';
+ALTER TABLESPACE nv_alter_ts RESET (non_voting_replica_placement);
+SELECT spcoptions FROM pg_tablespace WHERE spcname = 'nv_alter_ts';
+-- Without replica_placement the option is rejected.
+ALTER TABLESPACE nv_alter_ts RESET (replica_placement);
+ALTER TABLESPACE nv_alter_ts SET (non_voting_replica_placement='{"num_replicas":1}');
+DROP TABLESPACE nv_alter_ts;
+DROP TABLESPACE nv_ts;
+
 -- Test ALTER TABLE/INDEX/MATERILIZED VIEW ALL IN TABLESPACE ... SET TABLESPACE ...
 
 CREATE TABLESPACE tsp1 WITH (replica_placement = '{"num_replicas": 1, "placement_blocks": [{ "cloud" : "cloud1", "region" : "region1", "zone" : "zone1", "min_num_replicas" : 1 }]}');

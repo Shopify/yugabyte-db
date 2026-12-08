@@ -39,6 +39,7 @@
 #include "yb/master/catalog_manager_util.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_cluster.pb.h"
+#include "yb/master/ysql_tablespace_manager.h"
 #include "yb/util/format.h"
 #include "yb/util/storage_tier.h"
 
@@ -1122,6 +1123,117 @@ TEST(TestCatalogManager, GetExpectedNumberOfReplicas) {
   cluster.mutable_live_replicas()->clear_placement_uuid();
   ASSERT_EQ(expected(""), std::make_pair(5, 0));
   ASSERT_EQ(expected("rr"), std::make_pair(5, 2));
+}
+
+// A present non_voting_replicas counts as set whatever it holds, so a request carrying only that
+// field is detected. An absent one changes nothing.
+TEST(TestCatalogManager, IsReplicationInfoSetCountsNonVotingReplicas) {
+  ReplicationInfoPB replication_info;
+  ASSERT_FALSE(IsReplicationInfoSet(replication_info));
+  replication_info.mutable_non_voting_replicas();
+  ASSERT_TRUE(IsReplicationInfoSet(replication_info));
+  replication_info.mutable_non_voting_replicas()->set_num_replicas(1);
+  ASSERT_TRUE(IsReplicationInfoSet(replication_info));
+  replication_info.clear_non_voting_replicas();
+  ASSERT_FALSE(IsReplicationInfoSet(replication_info));
+}
+
+namespace {
+
+ReplicationInfoPB ReplicationInfoWithNonVoters() {
+  ReplicationInfoPB replication_info;
+  replication_info.mutable_live_replicas()->set_num_replicas(3);
+  auto* read_replicas = replication_info.add_read_replicas();
+  read_replicas->set_placement_uuid("rr");
+  read_replicas->set_num_replicas(1);
+  replication_info.mutable_non_voting_replicas()->set_num_replicas(2);
+  return replication_info;
+}
+
+}  // namespace
+
+// Only transaction status tables lose their non-voting placement; live and read replica
+// placements stay as they are.
+TEST(TestCatalogManager, ClearNonVotingReplicasForTableType) {
+  const auto original = ReplicationInfoWithNonVoters();
+  for (const auto table_type : {YQL_TABLE_TYPE, REDIS_TABLE_TYPE, PGSQL_TABLE_TYPE}) {
+    auto replication_info = original;
+    CatalogManagerUtil::ClearNonVotingReplicasForTableType(table_type, &replication_info);
+    ASSERT_EQ(replication_info.SerializeAsString(), original.SerializeAsString())
+        << TableType_Name(table_type);
+  }
+
+  auto replication_info = original;
+  CatalogManagerUtil::ClearNonVotingReplicasForTableType(
+      TRANSACTION_STATUS_TABLE_TYPE, &replication_info);
+  ASSERT_FALSE(replication_info.has_non_voting_replicas());
+  auto expected = original;
+  expected.clear_non_voting_replicas();
+  ASSERT_EQ(replication_info.SerializeAsString(), expected.SerializeAsString());
+}
+
+// A tablespace-local transaction status table takes its placement from the same tablespace map
+// entry as the user tables in the tablespace, but resolves without non-voting replicas. The map
+// entry itself keeps them.
+TEST(TestCatalogManager, GetTableReplicationInfoClearsNonVotersOfStatusTables) {
+  const TablespaceId kTablespaceId = "ts_nv";
+  const auto tablespace_replication_info = ReplicationInfoWithNonVoters();
+  auto tablespace_map = std::make_shared<TablespaceIdToReplicationInfoMap>();
+  // The two default tablespaces, so that the map holds a custom one.
+  (*tablespace_map)["pg_default"] = std::nullopt;
+  (*tablespace_map)["pg_global"] = std::nullopt;
+  (*tablespace_map)[kTablespaceId] = tablespace_replication_info;
+
+  const auto make_table = [&](const TableId& table_id, TableType table_type) {
+    scoped_refptr<TableInfo> table(new TableInfo(table_id, /* colocated */ false));
+    auto l = table->LockForWrite();
+    auto& pb = l.mutable_data()->pb;
+    pb.set_table_type(table_type);
+    pb.set_namespace_id("ns");
+    pb.set_tablespace_id(kTablespaceId);
+    if (table_type == TRANSACTION_STATUS_TABLE_TYPE) {
+      pb.set_transaction_table_tablespace_id(kTablespaceId);
+    }
+    l.Commit();
+    return table;
+  };
+  const auto user_table = make_table("t", PGSQL_TABLE_TYPE);
+  const auto status_table = make_table("transactions_t", TRANSACTION_STATUS_TABLE_TYPE);
+
+  auto table_to_tablespace_map = std::make_shared<TableToTablespaceIdMap>();
+  (*table_to_tablespace_map)[user_table->id()] = kTablespaceId;
+  const auto tablespace_manager =
+      std::make_shared<YsqlTablespaceManager>(tablespace_map, table_to_tablespace_map);
+
+  ReplicationInfoPB cluster_replication_info;
+  cluster_replication_info.mutable_live_replicas()->set_num_replicas(1);
+
+  const auto user_replication_info = ASSERT_RESULT(CatalogManagerUtil::GetTableReplicationInfo(
+      user_table, tablespace_manager, cluster_replication_info));
+  ASSERT_EQ(user_replication_info.SerializeAsString(),
+            tablespace_replication_info.SerializeAsString());
+
+  const auto status_replication_info = ASSERT_RESULT(CatalogManagerUtil::GetTableReplicationInfo(
+      status_table, tablespace_manager, cluster_replication_info));
+  ASSERT_FALSE(status_replication_info.has_non_voting_replicas());
+  ASSERT_EQ(status_replication_info.live_replicas().num_replicas(), 3);
+  ASSERT_EQ(status_replication_info.read_replicas_size(), 1);
+  ASSERT_EQ(status_replication_info.read_replicas(0).placement_uuid(), "rr");
+
+  ASSERT_TRUE(ASSERT_RESULT(tablespace_manager->GetTablespaceReplicationInfo(kTablespaceId))
+                  ->has_non_voting_replicas());
+
+  // Table-level replication info is cleared the same way.
+  {
+    auto l = status_table->LockForWrite();
+    *l.mutable_data()->pb.mutable_replication_info() = tablespace_replication_info;
+    l.Commit();
+  }
+  const auto table_level_replication_info = ASSERT_RESULT(
+      CatalogManagerUtil::GetTableReplicationInfo(
+          status_table, tablespace_manager, cluster_replication_info));
+  ASSERT_FALSE(table_level_replication_info.has_non_voting_replicas());
+  ASSERT_EQ(table_level_replication_info.read_replicas_size(), 1);
 }
 
 TEST(TestCatalogManager, PerTableLoadStateInitRequiresEveryTs) {

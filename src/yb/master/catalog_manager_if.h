@@ -150,7 +150,7 @@ class CatalogManagerIf : public tserver::TabletPeerLookupIf {
 
   virtual Result<ReplicationInfoPB> GetTableReplicationInfo(
       const ReplicationInfoPB& table_replication_info,
-      const TablespaceId& tablespace_id) = 0;
+      const TablespaceId& tablespace_id, TableType table_type) = 0;
 
   virtual Result<ReplicationInfoPB> GetTableReplicationInfoNoDefault(
       const TableInfoPtr& table) const = 0;

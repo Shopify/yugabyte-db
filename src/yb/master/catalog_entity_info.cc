@@ -1455,7 +1455,8 @@ bool IsReplicationInfoSet(const ReplicationInfoPB& replication_info) {
         live_placement_info.placement_uuid().empty()) ||
       !replication_info.read_replicas().empty() ||
       !replication_info.affinitized_leaders().empty() ||
-      !replication_info.multi_affinitized_leaders().empty()) {
+      !replication_info.multi_affinitized_leaders().empty() ||
+      replication_info.has_non_voting_replicas()) {
     return true;
   }
   return false;

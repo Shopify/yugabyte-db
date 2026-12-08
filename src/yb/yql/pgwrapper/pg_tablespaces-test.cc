@@ -37,6 +37,7 @@ DECLARE_bool(auto_promote_nonlocal_transactions_to_global);
 DECLARE_bool(force_global_transactions);
 DECLARE_bool(transaction_tables_use_preferred_zones);
 DECLARE_bool(TEST_skip_election_when_fail_detected);
+DECLARE_bool(ysql_yb_enable_non_voting_replica_placement);
 
 using namespace std::literals;
 
@@ -407,6 +408,16 @@ class PgTablespacesTest : public GeoTransactionsTestBase {
     ASSERT_EQ(rows, std::vector({1, 2}));
   }
 
+  // Sets the non-voting placement AutoFlag on every tserver of the (in-process) cluster, and waits
+  // until the backend behind conn has reloaded its PG conf.
+  Status SetNonVotingReplicaPlacementEnabled(pgwrapper::PGConn& conn, bool enabled) {
+    RETURN_NOT_OK(SET_FLAG(ysql_yb_enable_non_voting_replica_placement, enabled));
+    return WaitFor([&]() -> Result<bool> {
+      return VERIFY_RESULT(conn.FetchRow<std::string>(
+          "SHOW yb_enable_non_voting_replica_placement")) == (enabled ? "on" : "off");
+    }, 10s * kTimeMultiplier, "Timed out waiting for the setting to reach postgres");
+  }
+
  private:
   const std::vector<std::string> object_names_ = {kTableName, kIndexName, kMatViewName};
 };
@@ -743,6 +754,148 @@ TEST_F(PgTablespacesTest, CreateTablePersistsTablespace) {
     ASSERT_TRUE(table->LockForRead()->pb.has_no_custom_tablespace()) << table->id();
   }
   ASSERT_EQ(num_tablegroup_parents, 1);
+}
+
+namespace {
+
+constexpr auto kNonVotingGateError =
+    "tablespace option \"non_voting_replica_placement\" is not available until the cluster "
+    "upgrade is finalized";
+constexpr auto kNonVotingLivePlacement =
+    R"({"num_replicas":3,"placement_blocks":[)"
+    R"({"cloud":"cloud0","region":"region1","zone":"zone","min_num_replicas":1},)"
+    R"({"cloud":"cloud0","region":"region2","zone":"zone","min_num_replicas":1},)"
+    R"({"cloud":"cloud0","region":"region3","zone":"zone","min_num_replicas":1}]})";
+constexpr auto kNonVotingPlacement =
+    R"({"num_replicas":1,"placement_blocks":[)"
+    R"({"cloud":"cloud0","region":"region1","zone":"zone","min_num_replicas":1}]})";
+
+} // namespace
+
+// The non_voting_replica_placement option is accepted by CREATE and ALTER TABLESPACE only once
+// its AutoFlag is on. The flag reaches running backends through the PG conf reload, so a flip at
+// runtime takes effect on an existing connection. Neither RESET of the option nor placing tables
+// in a tablespace that already has it is gated.
+TEST_F(PgTablespacesTest, NonVotingReplicaPlacementGate) {
+  auto conn = ASSERT_RESULT(Connect());
+  const auto create_cmd = Format(
+      "CREATE TABLESPACE nv WITH (replica_placement='$0', non_voting_replica_placement='$1')",
+      kNonVotingLivePlacement, kNonVotingPlacement);
+  const auto alter_cmd = Format(
+      "ALTER TABLESPACE plain SET (non_voting_replica_placement='$0')", kNonVotingPlacement);
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLESPACE plain WITH (replica_placement='$0')", kNonVotingLivePlacement));
+
+  ASSERT_OK(SetNonVotingReplicaPlacementEnabled(conn, false));
+  ASSERT_NOK_STR_CONTAINS(conn.Execute(create_cmd), kNonVotingGateError);
+  ASSERT_NOK_STR_CONTAINS(conn.Execute(alter_cmd), kNonVotingGateError);
+  // The gate runs before the value is parsed.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.ExecuteFormat(
+          "CREATE TABLESPACE bad WITH (replica_placement='$0', "
+          "non_voting_replica_placement='not json')", kNonVotingLivePlacement),
+      kNonVotingGateError);
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLESPACE plain SET (non_voting_replica_placement='')"),
+      kNonVotingGateError);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT COUNT(*) FROM pg_tablespace WHERE spcname IN ('nv', 'bad')")), 0);
+
+  ASSERT_OK(SetNonVotingReplicaPlacementEnabled(conn, true));
+  ASSERT_OK(conn.Execute(create_cmd));
+  ASSERT_OK(conn.Execute(alter_cmd));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT COUNT(*) FROM pg_tablespace WHERE "
+      "array_to_string(spcoptions, ',') LIKE '%non_voting_replica_placement=%'")), 2);
+
+  ASSERT_OK(SetNonVotingReplicaPlacementEnabled(conn, false));
+  // Tables can still be placed in a tablespace with the option.
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY) TABLESPACE nv"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t SET TABLESPACE plain"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t SET TABLESPACE nv"));
+  // RESET drops the option from the new options, so it passes the gate.
+  ASSERT_OK(conn.Execute("ALTER TABLESPACE plain RESET (non_voting_replica_placement)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT COUNT(*) FROM pg_tablespace WHERE spcname = 'plain' AND "
+      "array_to_string(spcoptions, ',') LIKE '%non_voting_replica_placement=%'")), 0);
+}
+
+// With the option set, the master's tablespace map carries non_voting_replicas, without a
+// placement uuid, for the tables in the tablespace, but not for the tablespace's transaction
+// status table. No balancer pass places non-voting replicas yet, so the tablets only have voters.
+TEST_F(PgTablespacesTest, NonVotingReplicaPlacementPlacesNoObservers) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = true;
+
+  auto conn = ASSERT_RESULT(Connect());
+  // A new cluster starts with its AutoFlags promoted.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SHOW yb_enable_non_voting_replica_placement")), "on");
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLESPACE nv WITH (replica_placement='$0', non_voting_replica_placement='$1')",
+      kNonVotingLivePlacement, kNonVotingPlacement));
+  ASSERT_OK(conn.Execute("CREATE TABLE nv_tbl (k INT PRIMARY KEY) TABLESPACE nv"));
+  ASSERT_OK(conn.Execute("INSERT INTO nv_tbl VALUES (1)"));
+
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  const auto tablespace_id = GetPgsqlTablespaceId(ASSERT_RESULT(GetTablespaceOid("nv")));
+  auto find_table = [&](const std::string& name) -> Result<master::TableInfoPtr> {
+    for (const auto& table : VERIFY_RESULT(client_->ListTables(name))) {
+      if (table.table_name() == name) {
+        auto info = catalog_manager.GetTableInfo(table.table_id());
+        SCHECK(info, NotFound, Format("No TableInfo for $0", name));
+        return info;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "Table $0 not found", name);
+  };
+
+  const auto table = ASSERT_RESULT(find_table("nv_tbl"));
+  ReplicationInfoPB table_replication_info;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    table_replication_info = VERIFY_RESULT(catalog_manager.GetTableReplicationInfoNoDefault(table));
+    return table_replication_info.has_non_voting_replicas();
+  }, 30s * kTimeMultiplier, "Waiting for the table to resolve to the tablespace placement"));
+  ASSERT_EQ(table_replication_info.live_replicas().num_replicas(), 3);
+  const auto& non_voting_replicas = table_replication_info.non_voting_replicas();
+  ASSERT_EQ(non_voting_replicas.num_replicas(), 1);
+  ASSERT_FALSE(non_voting_replicas.has_placement_uuid());
+  ASSERT_EQ(non_voting_replicas.placement_blocks_size(), 1);
+  ASSERT_EQ(non_voting_replicas.placement_blocks(0).cloud_info().placement_region(), "region1");
+
+  const auto status_table = ASSERT_RESULT(find_table(
+      Format("transactions_$0", ASSERT_RESULT(GetTablespaceOid("nv")))));
+  const auto status_replication_info =
+      ASSERT_RESULT(catalog_manager.GetTableReplicationInfoNoDefault(status_table));
+  ASSERT_FALSE(status_replication_info.has_non_voting_replicas());
+  ASSERT_EQ(status_replication_info.live_replicas().num_replicas(), 3);
+  // The create-time resolution, used for the status table's tablets, clears it too.
+  {
+    const auto status_table_pb = status_table->LockForRead()->pb;
+    ASSERT_EQ(status_table_pb.table_type(), TRANSACTION_STATUS_TABLE_TYPE);
+    const auto create_time_replication_info = ASSERT_RESULT(
+        catalog_manager.GetTableReplicationInfo(
+            status_table_pb.replication_info(), tablespace_id, status_table_pb.table_type()));
+    ASSERT_FALSE(create_time_replication_info.has_non_voting_replicas());
+    ASSERT_TRUE(ASSERT_RESULT(catalog_manager.GetTableReplicationInfo(
+        status_table_pb.replication_info(), tablespace_id, PGSQL_TABLE_TYPE))
+            .has_non_voting_replicas());
+  }
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return client_->IsLoadBalancerIdle();
+  }, kWaitLeaderDistributionTimeout, "Timeout waiting for load balancer to go idle"));
+  for (const auto& name : {std::string("nv_tbl"), status_table->name()}) {
+    const auto tablets = ASSERT_RESULT(GetTabletsForTable(name));
+    ASSERT_FALSE(tablets.empty()) << name;
+    for (const auto& tablet : tablets) {
+      ASSERT_EQ(tablet.replicas_size(), 3) << name << ": " << tablet.ShortDebugString();
+      for (const auto& replica : tablet.replicas()) {
+        ASSERT_EQ(replica.member_type(), consensus::PeerMemberType::VOTER)
+            << name << ": " << tablet.ShortDebugString();
+      }
+    }
+  }
 }
 
 } // namespace client

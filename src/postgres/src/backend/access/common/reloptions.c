@@ -761,6 +761,19 @@ static relopt_string stringRelOpts[] =
 	},
 	{
 		{
+			"non_voting_replica_placement",
+			"Json formatted string with array of placement policies",
+			RELOPT_KIND_YB_TABLESPACE,
+			AccessExclusiveLock
+		},
+		0,						/* default_len */
+		true,					/* default_isnull */
+		NULL,					/* validate_cb */
+		NULL,					/* fill_cb */
+		NULL					/* default_val */
+	},
+	{
+		{
 			"yb_presplit",
 			"Pre-split configuration: number of tablets (e.g., '5') or split points (e.g., '((100),(200))').",
 			RELOPT_KIND_HEAP | RELOPT_KIND_INDEX | RELOPT_KIND_PARTITIONED,
@@ -2714,7 +2727,9 @@ yb_tablespace_reloptions(Datum reloptions, bool validate)
 		{"replica_placement", RELOPT_TYPE_STRING,
 		 offsetof(YBTableSpaceOpts, placement_offset)},
 		{"read_replica_placement", RELOPT_TYPE_STRING,
-		 offsetof(YBTableSpaceOpts, read_replica_placement_offset)}
+		 offsetof(YBTableSpaceOpts, read_replica_placement_offset)},
+		{"non_voting_replica_placement", RELOPT_TYPE_STRING,
+		 offsetof(YBTableSpaceOpts, non_voting_replica_placement_offset)}
 	};
 
 	options = parseRelOptions(reloptions, validate, RELOPT_KIND_YB_TABLESPACE, &numoptions);
@@ -2734,13 +2749,18 @@ yb_tablespace_reloptions(Datum reloptions, bool validate)
 	{
 		const char *live_replicas_str = NULL;
 		const char *read_replicas_str = NULL;
+		const char *non_voting_replicas_str = NULL;
 
 		if (tsopts->placement_offset > 0)
 			live_replicas_str = (char *) tsopts + tsopts->placement_offset;
 		if (tsopts->read_replica_placement_offset > 0)
 			read_replicas_str = (char *) tsopts + tsopts->read_replica_placement_offset;
+		if (tsopts->non_voting_replica_placement_offset > 0)
+			non_voting_replicas_str =
+				(char *) tsopts + tsopts->non_voting_replica_placement_offset;
 
-		validatePlacementConfigurations(live_replicas_str, read_replicas_str);
+		validatePlacementConfigurations(live_replicas_str, read_replicas_str,
+										non_voting_replicas_str);
 	}
 
 	pfree(options);

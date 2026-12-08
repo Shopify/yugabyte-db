@@ -1247,23 +1247,27 @@ void PgSession::SetDdlHasSyscatalogChanges() {
 Status PgSession::ValidatePlacements(
     const std::string& live_placement_info,
     const std::string& read_replica_placement_info,
+    const std::string& non_voting_replica_placement_info,
     bool check_satisfiable) {
-  // If no placements were provided, fall back to cluster defaults.
-  if (live_placement_info.empty() && read_replica_placement_info.empty()) {
+  if (live_placement_info.empty()) {
+    if (!read_replica_placement_info.empty()) {
+      return STATUS(InvalidArgument,
+                    "read_replica_placement option requires replica_placement to be set");
+    }
+    if (!non_voting_replica_placement_info.empty()) {
+      return STATUS(InvalidArgument,
+                    "non_voting_replica_placement option requires replica_placement to be set");
+    }
+    // If no placements were provided, fall back to cluster defaults.
     return Status::OK();
-  }
-
-  if (!read_replica_placement_info.empty() && live_placement_info.empty()) {
-    return STATUS(InvalidArgument,
-                  "read_replica_placement option requires replica_placement to be set");
   }
 
   ReplicationInfoPB replication_info =
       VERIFY_RESULT(TablespaceParser::FromString(
-          live_placement_info, read_replica_placement_info,
+          live_placement_info, read_replica_placement_info, non_voting_replica_placement_info,
           true /* fail_on_validation_error */));
 
-  if (check_satisfiable && !live_placement_info.empty()) {
+  if (check_satisfiable) {
     tserver::PgValidatePlacementRequestPB req;
     *req.mutable_replication_info() = std::move(replication_info);
     return pg_client_.ValidatePlacement(&req);

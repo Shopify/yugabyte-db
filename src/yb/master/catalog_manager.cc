@@ -2600,28 +2600,29 @@ Status TEST_MaybeFakeAbortTableCreation(
 
 Result<ReplicationInfoPB> CatalogManager::GetTableReplicationInfo(
   const ReplicationInfoPB& table_replication_info,
-  const TablespaceId& tablespace_id) {
-
+  const TablespaceId& tablespace_id, TableType table_type) {
+  ReplicationInfoPB result;
   if (IsReplicationInfoSet(table_replication_info)) {
     // The table has custom replication info set for it, return it if valid.
     RETURN_NOT_OK(ValidateTableReplicationInfo(table_replication_info));
-    return table_replication_info;
-  }
-  // Table level replication info not set. Check whether the table is
-  // associated with a tablespace and if so, return the tablespace
-  // replication info.
-  if (FLAGS_enable_ysql_tablespaces_for_placement) {
-    std::optional<ReplicationInfoPB> tablespace_pb =
-        VERIFY_RESULT(GetTablespaceReplicationInfoWithRetry(tablespace_id));
+    result = table_replication_info;
+  } else {
+    // Table level replication info not set. Check whether the table is
+    // associated with a tablespace and if so, return the tablespace
+    // replication info.
+    std::optional<ReplicationInfoPB> tablespace_pb;
+    if (FLAGS_enable_ysql_tablespaces_for_placement) {
+      tablespace_pb = VERIFY_RESULT(GetTablespaceReplicationInfoWithRetry(tablespace_id));
+    }
     if (tablespace_pb) {
-      // Return the tablespace placement.
-      return tablespace_pb.value();
+      result = std::move(*tablespace_pb);
+    } else {
+      // Neither table nor tablespace info set. Return cluster level replication info.
+      result = ClusterConfig()->LockForRead()->pb.replication_info();
     }
   }
-
-  // Neither table nor tablespace info set. Return cluster level replication info.
-  auto l = ClusterConfig()->LockForRead();
-  return l->pb.replication_info();
+  CatalogManagerUtil::ClearNonVotingReplicasForTableType(table_type, &result);
+  return result;
 }
 
 ReplicationInfoPB CatalogManager::GetTableReplicationInfoWithDefault(
@@ -2719,6 +2720,18 @@ Status CatalogManager::ValidateTableReplicationInfo(
   for (const auto& read_replicas : replication_info.read_replicas()) {
     RETURN_NOT_OK(CatalogManagerUtil::ValidateMaxNumReplicasFields(read_replicas));
   }
+  // Only malformed fields are rejected here. Whether the field may be used at all (only through a
+  // tablespace) is checked at the request entry points, because a failure here during the
+  // tablespace refresh would silently move the tablespace's tables to the cluster placement.
+  if (replication_info.has_non_voting_replicas()) {
+    const auto& non_voting_replicas = replication_info.non_voting_replicas();
+    RETURN_NOT_OK(CatalogManagerUtil::ValidateMaxNumReplicasFields(non_voting_replicas));
+    if (!non_voting_replicas.placement_uuid().empty()) {
+      return STATUS(InvalidArgument,
+          "Non-voting replica placement must not set a placement uuid: non-voting replicas are "
+          "placed on the live tservers.");
+    }
+  }
 
   auto l = ClusterConfig()->LockForRead();
   const ReplicationInfoPB& cluster_replication_info = l->pb.replication_info();
@@ -2801,6 +2814,8 @@ Result<shared_ptr<TablespaceIdToReplicationInfoMap>> CatalogManager::GetYsqlTabl
         unique_rr_uuid && !unique_rr_uuid->empty()) {
       replication_info.mutable_read_replicas(0)->set_placement_uuid(*unique_rr_uuid);
     }
+    // non_voting_replicas.placement_uuid stays empty: non-voters are placed on the live tservers
+    // by block, not by uuid.
   }
 
   // Before updating the tablespace placement map, validate the
@@ -5094,6 +5109,12 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
     }
   }
 
+  if (req.replication_info().has_non_voting_replicas()) {
+    const Status s = STATUS(InvalidArgument,
+        "non-voting replica placement is only supported through YSQL tablespaces");
+    return SetupError(resp->mutable_error(), MasterErrorPB::INVALID_REQUEST, s);
+  }
+
   if (IsReplicationInfoSet(req.replication_info()) && req.table_type() == PGSQL_TABLE_TYPE) {
     const Status s = STATUS(InvalidArgument, "Cannot set placement policy for YSQL tables "
         "use Tablespaces instead");
@@ -5102,7 +5123,7 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
 
   // Get placement info.
   const ReplicationInfoPB& replication_info = VERIFY_RESULT(
-    GetTableReplicationInfo(req.replication_info(), req.tablespace_id()));
+    GetTableReplicationInfo(req.replication_info(), req.tablespace_id(), req.table_type()));
   // Whether the table is joining an existing colocation group, in other words it is a colocated
   // non-parent table. Such tables will reuse tablets of their respective colocation group.
   bool joining_colocation_group =
@@ -5942,7 +5963,8 @@ Status CatalogManager::CreateTransactionStatusTableInternal(
     // that match the placement info.
     if (req.has_tablespace_id() || req.has_replication_info()) {
       const ReplicationInfoPB& table_replication_info =
-          VERIFY_RESULT(GetTableReplicationInfo(req.replication_info(), req.tablespace_id()));
+          VERIFY_RESULT(GetTableReplicationInfo(
+              req.replication_info(), req.tablespace_id(), req.table_type()));
       auto live_tservers = VERIFY_RESULT(FindTServersForPlacementInfo(
           table_replication_info.live_replicas(), GetAllLiveNotBlacklistedTServers()));
       num_tablets = narrow_cast<int>(
@@ -9161,6 +9183,11 @@ Status CatalogManager::AlterTableWithBatchTracker(
 
   // Check if there has been any changes to the placement policies for this table.
   if (req->has_replication_info()) {
+    if (req->replication_info().has_non_voting_replicas()) {
+      const Status s = STATUS(InvalidArgument,
+          "non-voting replica placement is only supported through YSQL tablespaces");
+      return SetupError(resp->mutable_error(), MasterErrorPB::INVALID_REQUEST, s);
+    }
     if (table->GetTableType() == PGSQL_TABLE_TYPE) {
       const Status s = STATUS(InvalidArgument,
             "Placement policy cannot be altered for YSQL tables, use Tablespaces");
@@ -13279,7 +13306,7 @@ Result<std::vector<CatalogManager::PlacementCandidates>> CatalogManager::BuildPl
     const auto tablespace_id =
         table_guard->pb.has_tablespace_id() ? table_guard->pb.tablespace_id() : TablespaceId();
     replication_info = VERIFY_RESULT(GetTableReplicationInfo(
-        table_guard->pb.replication_info(), tablespace_id));
+        table_guard->pb.replication_info(), tablespace_id, table_guard->pb.table_type()));
   }
 
   // Validate if we have enough tservers to put the replicas.

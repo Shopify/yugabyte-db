@@ -836,7 +836,7 @@ class PgApiImpl {
   // System Validation.
   Status ValidatePlacements(
       const char *live_placement_info, const char *read_placement_info,
-      bool check_satisfiable);
+      const char *non_voting_placement_info, bool check_satisfiable);
 
   Result<bool> CheckIfPitrActive();
 

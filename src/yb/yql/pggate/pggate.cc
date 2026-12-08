@@ -2575,10 +2575,11 @@ Status PgApiImpl::GetIndexBackfillProgress(
 
 Status PgApiImpl::ValidatePlacements(
     const char *live_placement_info, const char *read_replica_placement_info,
-    bool check_satisfiable) {
+    const char *non_voting_placement_info, bool check_satisfiable) {
   return pg_session_->ValidatePlacements(
       live_placement_info ? std::string(live_placement_info) : std::string(),
       read_replica_placement_info ? std::string(read_replica_placement_info) : std::string(),
+      non_voting_placement_info ? std::string(non_voting_placement_info) : std::string(),
       check_satisfiable);
 }
 

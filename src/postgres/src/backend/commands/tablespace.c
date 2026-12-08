@@ -112,14 +112,34 @@ static bool destroy_tablespace_directories(Oid tablespaceoid, bool redo);
  */
 void
 validatePlacementConfigurations(const char *live_placement,
-								const char *read_replica_placement)
+								const char *read_replica_placement,
+								const char *non_voting_replica_placement)
 {
+	/*
+	 * Gate non_voting_replica_placement on its AutoFlag here: this runs exactly
+	 * once for CREATE TABLESPACE and once for ALTER TABLESPACE (through
+	 * yb_tablespace_reloptions with validate), with the full new option set,
+	 * and never for CREATE TABLE or ALTER TABLE SET TABLESPACE.  Until the
+	 * upgrade is finalized an older master may lead, and it skips a
+	 * pg_tablespace row with an option it doesn't know, moving the
+	 * tablespace's tables to the cluster placement.  So any value, even an
+	 * empty or malformed one, is rejected before it is parsed.  RESET of the
+	 * option leaves it out of the new options and passes.
+	 */
+	if (non_voting_replica_placement != NULL &&
+		!yb_enable_non_voting_replica_placement)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("tablespace option \"non_voting_replica_placement\" is not "
+						"available until the cluster upgrade is finalized")));
+
 	/*
 	 * Do not validate that the current set of tservers can satisfy the placement
 	 * because some users add tservers after creating a tablespace (but
 	 * before creating any associated table).
 	 */
 	YBCValidatePlacements(live_placement, read_replica_placement,
+						  non_voting_replica_placement,
 						  /* check_satisfiable */ false);
 }
 
@@ -1717,21 +1737,26 @@ yb_get_tablespace_options(Datum **options, int *num_options, Oid spc_oid)
  * yb_extract_tablespace_placement_options - extract Yugabyte placement
  * options from a pg_tablespace spcoptions text array.
  *
- * live_placement and read_replica_placement are returned as palloc'd strings
- * without their reloption name prefixes, or NULL if absent.
+ * live_placement, read_replica_placement and non_voting_placement are
+ * returned as palloc'd strings without their reloption name prefixes, or NULL
+ * if absent.
  */
 static void
 yb_extract_tablespace_placement_options(Datum *options, int num_options,
 									   char **live_placement,
-									   char **read_replica_placement)
+									   char **read_replica_placement,
+									   char **non_voting_placement)
 {
 	const char *placement_prefix = "replica_placement=";
 	const char *read_prefix = "read_replica_placement=";
+	const char *non_voting_prefix = "non_voting_replica_placement=";
 	const int	placement_prefix_len = strlen(placement_prefix);
 	const int	read_prefix_len = strlen(read_prefix);
+	const int	non_voting_prefix_len = strlen(non_voting_prefix);
 
 	*live_placement = NULL;
 	*read_replica_placement = NULL;
+	*non_voting_placement = NULL;
 
 	if (options == NULL || num_options <= 0)
 		return;
@@ -1758,12 +1783,21 @@ yb_extract_tablespace_placement_options(Datum *options, int num_options,
 								"tablespaces.")));
 			*read_replica_placement = pstrdup(option + read_prefix_len);
 		}
+		else if (strncmp(option, non_voting_prefix, non_voting_prefix_len) == 0)
+		{
+			if (*non_voting_placement != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("duplicate non_voting_replica_placement option found")));
+			*non_voting_placement = pstrdup(option + non_voting_prefix_len);
+		}
 		else
 		{
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("expected replica_placement or read_replica_placement "
-							"option. Got %s", option)));
+					 errmsg("expected replica_placement, read_replica_placement or "
+							"non_voting_replica_placement option. Got %s",
+							option)));
 		}
 
 		pfree(option);
@@ -1777,6 +1811,7 @@ yb_validate_tablespace_placement_options(Datum reloptions, bool check_satisfiabl
 	int			num_options = 0;
 	char	   *live_placement = NULL;
 	char	   *read_replica_placement = NULL;
+	char	   *non_voting_placement = NULL;
 
 	if (reloptions != (Datum) 0)
 	{
@@ -1787,15 +1822,18 @@ yb_validate_tablespace_placement_options(Datum reloptions, bool check_satisfiabl
 	}
 
 	yb_extract_tablespace_placement_options(options, num_options,
-									   &live_placement, &read_replica_placement);
+									   &live_placement, &read_replica_placement,
+									   &non_voting_placement);
 
 	YBCValidatePlacements(live_placement, read_replica_placement,
-						  check_satisfiable);
+						  non_voting_placement, check_satisfiable);
 
 	if (live_placement)
 		pfree(live_placement);
 	if (read_replica_placement)
 		pfree(read_replica_placement);
+	if (non_voting_placement)
+		pfree(non_voting_placement);
 	if (options)
 		pfree(options);
 }
@@ -1807,21 +1845,25 @@ yb_validate_tablespace_placement_by_oid(Oid spc_oid, bool check_satisfiable)
 	int			num_options;
 	char	   *live_placement = NULL;
 	char	   *read_replica_placement = NULL;
+	char	   *non_voting_placement = NULL;
 
 	if (!OidIsValid(spc_oid))
 		return;
 
 	yb_get_tablespace_options(&options, &num_options, spc_oid);
 	yb_extract_tablespace_placement_options(options, num_options,
-									   &live_placement, &read_replica_placement);
+									   &live_placement, &read_replica_placement,
+									   &non_voting_placement);
 
 	YBCValidatePlacements(live_placement, read_replica_placement,
-						  check_satisfiable);
+						  non_voting_placement, check_satisfiable);
 
 	if (live_placement)
 		pfree(live_placement);
 	if (read_replica_placement)
 		pfree(read_replica_placement);
+	if (non_voting_placement)
+		pfree(non_voting_placement);
 	if (options)
 		pfree(options);
 }

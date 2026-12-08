@@ -1014,6 +1014,13 @@ extern bool yb_enable_advisory_locks;
 extern bool yb_enable_colocated_tables_with_tablespaces;
 
 /*
+ * Accept the non_voting_replica_placement tablespace option in CREATE and
+ * ALTER TABLESPACE. Backed by an AutoFlag that is promoted when the cluster
+ * upgrade is finalized.
+ */
+extern bool yb_enable_non_voting_replica_placement;
+
+/*
  * Enable invalidation messages.
  */
 extern bool yb_enable_invalidation_messages;

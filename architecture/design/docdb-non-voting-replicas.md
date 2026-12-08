@@ -1,8 +1,116 @@
 # Non-voting replicas
 
 Status: in development. The cluster balancer, the initial election and the expected replica
-counts classify replicas as described here. No table can ask for a non-voting replica yet, so
-the balancer treats every observer on a live tserver as surplus and removes it.
+counts classify replicas as described here. A YSQL tablespace can declare a non-voting placement,
+and the master carries it in the table's replication info, but nothing places non-voting replicas
+yet: the balancer still treats every observer on a live tserver as surplus and removes it.
+
+## Placement model
+
+A tablespace declares its non-voting replicas with the `non_voting_replica_placement` option,
+next to `replica_placement` and `read_replica_placement`:
+
+```sql
+CREATE TABLESPACE ts WITH (
+  replica_placement='{"num_replicas":3,"placement_blocks":[
+     {"cloud":"c","region":"r","zone":"z0","min_num_replicas":1},
+     {"cloud":"c","region":"r","zone":"z1","min_num_replicas":1},
+     {"cloud":"c","region":"r","zone":"z2","min_num_replicas":1}]}',
+  non_voting_replica_placement='{"num_replicas":2,"placement_blocks":[
+     {"cloud":"c","region":"r2","zone":"*","min_num_replicas":1},
+     {"cloud":"c","region":"r3","zone":"*","min_num_replicas":1}]}');
+```
+
+`TablespaceParser` parses it into `ReplicationInfoPB.non_voting_replicas`, a single
+`PlacementInfoPB`. The field is present only when the option is: a tablespace without the option
+parses to exactly the `ReplicationInfoPB` it did before the field existed, and
+`has_non_voting_replicas()` is what tells a tablespace with non-voting replicas apart.
+
+The placement is resolved against the live tservers by placement block alone, so it has no
+`placement_uuid`. The parser rejects the key, even with an empty value, and
+`CatalogManager::GetYsqlTablespaceInfo`, which fills in the live uuid and the unique read replica
+uuid, leaves it unset. Read replica placements resolve by uuid, and a missing or live uuid there
+is what put observers on the live tservers by accident (see "Stray observers and repair").
+
+The rules:
+
+- the JSON grammar is the read replica one: `num_replicas`, `placement_blocks` with
+  `min_num_replicas`, `max_num_replicas` and wildcards, and `storage_tier` (subject to
+  `enable_tiered_storage`); `leader_preference` is rejected, since non-voters never lead;
+- `replica_placement` must be set too;
+- it is independent of `read_replica_placement`, and its blocks may overlap the voter blocks.
+  `ValidateReplicationInfo` in `tablespace_parser.cc` checks it on its own, like a read replica
+  placement: `num_replicas > 0`, the block minima and maxima, duplicate blocks;
+- only tablespaces carry it (see below);
+- transaction status tables never get non-voters (see below).
+
+## Where the option is validated and gated
+
+**Backend.** CREATE and ALTER TABLESPACE validate the option in the postgres backend:
+`validatePlacementConfigurations` calls `YBCValidatePlacements`, which reaches
+`PgSession::ValidatePlacements` and `TablespaceParser::FromString` through pggate. ALTER
+validates the full new option set, so `ALTER TABLESPACE ... RESET (non_voting_replica_placement)`
+leaves the option out and always passes. CREATE TABLE and ALTER TABLE SET TABLESPACE validate the
+tablespace's stored options again (`yb_validate_tablespace_placement_by_oid`), including whether
+the live tservers can satisfy them; the satisfiability check ignores the non-voting placement.
+
+**AutoFlag gate.** `yb_enable_non_voting_replica_placement` (gflag
+`ysql_yb_enable_non_voting_replica_placement`, a `kLocalPersisted` PG AutoFlag) backs a
+`PGC_SIGHUP` GUC of the same name. `validatePlacementConfigurations` rejects the option with
+`ERRCODE_FEATURE_NOT_SUPPORTED` while the GUC is off, before parsing the value. That function runs
+exactly once for CREATE TABLESPACE and once for ALTER TABLESPACE (through
+`yb_tablespace_reloptions` with `validate`), and not for CREATE TABLE or ALTER TABLE SET
+TABLESPACE: a tablespace with the option can only exist once the flag is on. The flag reaches
+running backends like every PG-tagged flag: `PgSupervisor::RegisterPgFlagChangeNotifications`
+registers a callback that rewrites the PG conf and sends SIGHUP to postgres when the flag changes,
+including on AutoFlag promotion, and each backend applies the reload at its next command
+boundary.
+
+**Master.** The master does not check the flag and does not reject a tablespace for having the
+option. `GetYsqlTablespaceInfo` validates every tablespace with
+`CatalogManager::ValidateTableReplicationInfo`, and a failure marks the tablespace invalid, which
+silently moves its tables to the cluster placement. So that function only rejects a malformed
+non-voting placement (its block maxima, a set `placement_uuid`). Table-level and cluster-level
+non-voting placement is rejected at the request entry points instead, with "non-voting replica
+placement is only supported through YSQL tablespaces":
+
+- `CatalogManager::CreateTable`, for every table type, which also covers the transaction status
+  tables the master creates for a caller-supplied placement;
+- `CatalogManager::AlterTable`, when the request carries replication info;
+- `MasterClusterHandler::SetClusterConfig` (`ChangeMasterClusterConfig`, which yb-admin's
+  `modify_placement_info` and the read replica commands send). `SetPreferredZones` edits the stored
+  config in place and only touches affinitized leaders, so it can't add the field.
+
+`IsReplicationInfoSet` counts a present `non_voting_replicas` whatever it holds, so a request that
+carries only this field is rejected rather than ignored.
+
+## Transaction status tables
+
+Status tablets are used only through their leader, so non-voters would only add write traffic. A
+tablespace-local status table takes its placement from the tablespace map entry its user tables
+use, so the map keeps `non_voting_replicas`, and every resolution for a known table clears it for
+`TRANSACTION_STATUS_TABLE_TYPE` with `CatalogManagerUtil::ClearNonVotingReplicasForTableType`:
+
+- `CatalogManagerUtil::GetTableReplicationInfo`, used by the balancer, the expected replica counts,
+  tablet splitting, the health and background tasks, and the master UI's under-replication page
+  (through `GetTableReplicationInfoWithDefault` / `NoDefault`), and directly by the split and
+  preferred-leader checks;
+- `CatalogManager::GetTableReplicationInfo(table_replication_info, tablespace_id, table_type)`,
+  the resolution by tablespace id, used by `CreateTable`, `CreateTransactionStatusTableInternal`'s
+  tablet count, `BuildPlacementCandidates(table, ...)` and the master UI's table page.
+
+Read replica placements of status tables are unchanged.
+
+## Upgrade and rollback
+
+| state | non-voting tablespaces | rollback |
+|---|---|---|
+| binaries upgraded, AutoFlags not promoted | none: the new backends reject the option, old ones don't know it | safe |
+| AutoFlags promoted (finalized) | can be created | not supported: an old master's `SysCatalogTable::ReadPgTablespaceInfo` fails to parse a row with the option and skips it, so the tablespace's tables fall back to the cluster placement |
+
+Older binaries ignore the new proto field. `ALTER TABLESPACE ... RESET
+(non_voting_replica_placement)` stops using the feature, but it is a quiesce, not a rollback: it
+doesn't reverse finalization or make a downgrade possible.
 
 ## Replica kinds
 

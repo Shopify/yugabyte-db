@@ -1939,6 +1939,85 @@ TEST_F(MasterTest, TestInvalidPlacementInfo) {
   ASSERT_TRUE(s.IsInvalidArgument());
 }
 
+// Non-voting replica placement comes only from YSQL tablespaces. Every other way to set
+// replication info rejects it: table-level replication info in CreateTable (of any table type,
+// including the transaction status tables the master creates for a caller-supplied placement) and
+// AlterTable, and the cluster config.
+TEST_F(MasterTest, NonVotingReplicaPlacementOnlyThroughTablespaces) {
+  constexpr auto kExpectedError =
+      "non-voting replica placement is only supported through YSQL tablespaces";
+  const TableName kTableName = "t";
+  Schema schema({ColumnSchema("key", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST)});
+
+  const auto set_non_voting = [](ReplicationInfoPB* replication_info) {
+    replication_info->mutable_live_replicas()->set_num_replicas(1);
+    replication_info->mutable_non_voting_replicas()->set_num_replicas(1);
+  };
+
+  {
+    CreateTableRequestPB req;
+    set_non_voting(req.mutable_replication_info());
+    auto s = DoCreateTable(kTableName, schema, &req);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s;
+    ASSERT_STR_CONTAINS(s.ToString(), kExpectedError);
+  }
+  {
+    // Only the field: IsReplicationInfoSet counts it, so it can't be ignored either.
+    CreateTableRequestPB req;
+    req.mutable_replication_info()->mutable_non_voting_replicas();
+    auto s = DoCreateTable(kTableName, schema, &req);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s;
+    ASSERT_STR_CONTAINS(s.ToString(), kExpectedError);
+  }
+  {
+    rpc::ProxyCache proxy_cache(client_messenger_.get());
+    MasterAdminProxy admin_proxy(&proxy_cache, mini_master_->bound_rpc_addr());
+    CreateTransactionStatusTableRequestPB req;
+    CreateTransactionStatusTableResponsePB resp;
+    req.set_table_name("transactions_t");
+    set_non_voting(req.mutable_replication_info());
+    ASSERT_OK(admin_proxy.CreateTransactionStatusTable(req, &resp, ResetAndGetController()));
+    ASSERT_TRUE(resp.has_error());
+    ASSERT_STR_CONTAINS(resp.error().status().message(), kExpectedError);
+  }
+
+  ASSERT_OK(CreateTable(kTableName, schema));
+  {
+    AlterTableRequestPB req;
+    AlterTableResponsePB resp;
+    req.mutable_table()->set_table_name(kTableName);
+    req.mutable_table()->mutable_namespace_()->set_name(default_namespace_name);
+    set_non_voting(req.mutable_replication_info());
+    ASSERT_OK(proxy_ddl_->AlterTable(req, &resp, ResetAndGetController()));
+    ASSERT_TRUE(resp.has_error());
+    ASSERT_EQ(AppStatusPB::INVALID_ARGUMENT, resp.error().status().code());
+    ASSERT_STR_CONTAINS(resp.error().status().message(), kExpectedError);
+  }
+  {
+    TableId table_id;
+    ListTablesResponsePB tables;
+    ASSERT_NO_FATALS(DoListAllTables(&tables));
+    for (const auto& t : tables.tables()) {
+      if (t.name() == kTableName) {
+        table_id = t.id();
+      }
+    }
+    auto table = mini_master_->catalog_manager_impl().GetTableInfo(table_id);
+    ASSERT_NE(table, nullptr);
+    ASSERT_FALSE(table->LockForRead()->pb.replication_info().has_non_voting_replicas());
+  }
+
+  auto cluster_config = ASSERT_RESULT(cluster_client_->GetMasterClusterConfig());
+  const auto version = cluster_config.version();
+  set_non_voting(cluster_config.mutable_replication_info());
+  auto s = UpdateMasterClusterConfig(&cluster_config);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s;
+  ASSERT_STR_CONTAINS(s.ToString(), kExpectedError);
+  cluster_config = ASSERT_RESULT(cluster_client_->GetMasterClusterConfig());
+  ASSERT_EQ(cluster_config.version(), version);
+  ASSERT_FALSE(cluster_config.replication_info().has_non_voting_replicas());
+}
+
 TEST_F(MasterTest, TestNamespaces) {
   ListNamespacesResponsePB namespaces;
 

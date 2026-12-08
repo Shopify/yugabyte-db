@@ -40,9 +40,12 @@ class TablespaceParser {
   // extra validation checks fail. If it is false, then the function will return the replication
   // info and just log a warning. This is required for upgrade safety (and eventually to support the
   // a force flag in the yb-admin APIs).
+  // An empty placement string means the option is absent. In particular, the result has
+  // non_voting_replicas only when non_voting_replica_placement is non-empty.
   static Result<ReplicationInfoPB> FromString(
     const std::string& live_placement,
     const std::string& read_replica_placement,
+    const std::string& non_voting_replica_placement,
     bool fail_on_validation_error = true);
   static Result<ReplicationInfoPB> FromQLValue(
       const std::vector<std::string>& placements, bool fail_on_validation_error = true);
@@ -55,6 +58,9 @@ class TablespaceParser {
   static Status ReadReplicaPlacementInfoFromJson(
      const rapidjson::Document& placement,
      ReplicationInfoPB& replication_info);
+  static Status NonVotingReplicaPlacementInfoFromJson(
+     const rapidjson::Document& placement,
+     ReplicationInfoPB& replication_info);
   static Status PlacementInfoFromJson(
       const rapidjson::Value& placement, PlacementInfoPB* placement_info,
       ReplicationInfoPB& replication_info, ReplicaType replica_type);
@@ -63,7 +69,9 @@ class TablespaceParser {
       const rapidjson::Document& live_placement_document,
       const std::string& read_replica_placement,
       const rapidjson::Document& read_replica_placement_document,
-      bool fail_on_validation_error = true);
+      const std::string& non_voting_replica_placement,
+      const rapidjson::Document& non_voting_replica_placement_document,
+      bool fail_on_validation_error);
 };
 
 } // namespace yb

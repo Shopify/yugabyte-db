@@ -57,11 +57,21 @@ class CatalogManagerUtil {
   // multi AZ setup, else checks load distribution across tservers (single AZ).
   static Status IsLoadBalanced(const TSDescriptorVector& ts_descs);
 
+  // The table's own replication info if set, else its tablespace's, else the cluster's, after
+  // ClearNonVotingReplicasForTableType.
   static Result<ReplicationInfoPB> GetTableReplicationInfo(
       const scoped_refptr<const TableInfo>& table,
       const std::shared_ptr<const YsqlTablespaceManager>
           tablespace_manager,
       const ReplicationInfoPB& cluster_replication_info);
+
+  // Transaction status tablets are only used through their leader, so non-voting replicas would
+  // only add write traffic: a status table never gets non_voting_replicas, even when it takes its
+  // placement from a tablespace that has them. The tablespace map itself keeps the field for the
+  // user tables in the tablespace, so every path that resolves the replication info of a known
+  // table applies this to the result. Read replicas are left as they are.
+  static void ClearNonVotingReplicasForTableType(
+      TableType table_type, ReplicationInfoPB* replication_info);
 
   // For the given set of descriptors, checks if every tserver does not have an excess tablet leader
   // load given the preferred zones.
