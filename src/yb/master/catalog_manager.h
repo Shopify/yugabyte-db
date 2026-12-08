@@ -1157,7 +1157,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   };
 
   // Resolves and validates the table's replication info and builds the candidates for its live
-  // placement and each read replica placement.
+  // placement and each read replica placement. A read replica placement whose placement uuid is
+  // empty or the live one is skipped: it would resolve to the live tservers.
   Result<std::vector<PlacementCandidates>> BuildPlacementCandidates(
       const TableInfoPtr& table, const TSDescriptorVector& ts_descs);
 
@@ -2226,6 +2227,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   FRIEND_TEST(TestCatalogManager, PlaceReplicasExcludesOtherPlacementUuids);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasBlockWithTooFewTservers);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasOverlappingBlocksFail);
+  FRIEND_TEST(TestCatalogManager, PlaceReplicasOverlappingPlacementsFail);
+  FRIEND_TEST(TestCatalogManager, PlaceReplicasSkipsTserversOfEarlierPlacements);
   FRIEND_TEST(MasterTestXRepl, TestXReplBgTasksRunDuringSharedLockHold);
 
   // Called by SysCatalog::SysCatalogStateChanged when this node
@@ -2446,10 +2449,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       CMGlobalLoadState* global_state);
 
   // Places one placement's replicas: the minimum for each placement block first, then the rest
-  // on the least loaded allowed tservers, up to each block's effective maximum.
+  // on the least loaded allowed tservers, up to each block's effective maximum. Tservers in
+  // 'already_selected' are skipped, and the ones chosen are marked in it.
   static Status SelectReplicasForPlacement(
       const TSDescriptorVector& ts_descs, const PlacementCandidates& placement,
-      consensus::RaftConfigPB* config, CMPerTableLoadState* per_table_state);
+      consensus::RaftConfigPB* config, std::vector<bool>* already_selected,
+      CMPerTableLoadState* per_table_state);
 
   // Adds 'nreplicas' peers of 'member_type' to 'config', least loaded tservers in 'allowed'
   // first, skipping and then marking the ones in 'already_selected'.

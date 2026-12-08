@@ -13261,6 +13261,17 @@ bool TsInPlacement(const PlacementInfoPB& placement_info, const TSDescriptor& ts
   return ts_desc.placement_uuid().empty();
 }
 
+// Read replicas go on the tservers of a read-replica cluster, which has its own placement uuid.
+// Without one (a tablespace may omit it, and it stays empty when the cluster has no read-replica
+// cluster to fill it in from), or with the live one, a read replica placement would resolve to
+// the live tservers, which hold the voters. Such a placement gets no replicas, as for a uuid that
+// names no read-replica cluster yet.
+bool IsPlaceableReadReplicaPlacement(
+    const PlacementInfoPB& placement_info, const std::string& live_placement_uuid) {
+  return !placement_info.placement_uuid().empty() &&
+         placement_info.placement_uuid() != live_placement_uuid;
+}
+
 }  // namespace
 
 Result<std::vector<CatalogManager::PlacementCandidates>> CatalogManager::BuildPlacementCandidates(
@@ -13289,7 +13300,11 @@ Result<std::vector<CatalogManager::PlacementCandidates>> CatalogManager::BuildPl
   std::vector<PlacementCandidates> candidates;
   candidates.push_back(VERIFY_RESULT(BuildPlacementCandidates(
       replication_info.live_replicas(), ts_descs, PeerMemberType::VOTER)));
+  const auto live_placement_uuid = VERIFY_RESULT(placement_uuid());
   for (const auto& read_replicas : replication_info.read_replicas()) {
+    if (!IsPlaceableReadReplicaPlacement(read_replicas, live_placement_uuid)) {
+      continue;
+    }
     candidates.push_back(VERIFY_RESULT(BuildPlacementCandidates(
         read_replicas, ts_descs, PeerMemberType::OBSERVER)));
   }
@@ -13347,8 +13362,11 @@ Status CatalogManager::SelectReplicasForTablet(
   VLOG_WITH_FUNC(3) << "Committed consensus state: " << AsString(cstate);
   consensus::RaftConfigPB* config = cstate->mutable_config();
 
+  // Shared by all placements: a tserver can hold only one replica of the tablet.
+  std::vector<bool> already_selected(ts_descs.size(), false);
   for (const auto& placement : candidates) {
-    RETURN_NOT_OK(SelectReplicasForPlacement(ts_descs, placement, config, per_table_state));
+    RETURN_NOT_OK(SelectReplicasForPlacement(
+        ts_descs, placement, config, &already_selected, per_table_state));
   }
 
   VLOG_WITH_FUNC(1)
@@ -13371,17 +13389,16 @@ Status CatalogManager::SelectReplicasForTablet(
 
 Status CatalogManager::SelectReplicasForPlacement(
     const TSDescriptorVector& ts_descs, const PlacementCandidates& placement,
-    consensus::RaftConfigPB* config, CMPerTableLoadState* per_table_state) {
+    consensus::RaftConfigPB* config, std::vector<bool>* already_selected,
+    CMPerTableLoadState* per_table_state) {
   DCHECK_EQ(placement.all_allowed.size(), ts_descs.size());
   DCHECK_EQ(per_table_state->sorted_by_load().size(), ts_descs.size());
-  // Keep track of servers we've already selected, so that we don't attempt to
-  // put two replicas on the same host.
-  std::vector<bool> already_selected(ts_descs.size(), false);
+  DCHECK_EQ(already_selected->size(), ts_descs.size());
   if (placement.blocks.empty()) {
     // No placement blocks: spread the replicas across the whole placement.
     return SelectReplicas(
         ts_descs, placement.all_allowed, min(placement.nreplicas, placement.num_allowed), config,
-        &already_selected, placement.member_type, per_table_state);
+        already_selected, placement.member_type, per_table_state);
   }
 
   // Assign the minimum requested replicas in each placement block, then the leftover replicas
@@ -13395,7 +13412,7 @@ Status CatalogManager::SelectReplicasForPlacement(
     size_t num_replicas = min(block.min_num_replicas, block.num_allowed);
     min_replica_count_sum += block.min_num_replicas;
     RETURN_NOT_OK(SelectReplicas(
-        ts_descs, block.allowed, num_replicas, config, &already_selected, placement.member_type,
+        ts_descs, block.allowed, num_replicas, config, already_selected, placement.member_type,
         per_table_state));
     remaining_block_capacity.push_back(block.max_num_replicas - num_replicas);
   }
@@ -13410,7 +13427,7 @@ Status CatalogManager::SelectReplicasForPlacement(
     if (chosen.size() == replicas_left) {
       break;
     }
-    if (already_selected[idx]) {
+    if ((*already_selected)[idx]) {
       continue;
     }
     // The first block allowing the tserver is charged; blocks overlap only in table-level
@@ -13428,7 +13445,7 @@ Status CatalogManager::SelectReplicasForPlacement(
   // AddReplicaToConfig reorders sorted_by_load(), so add only after the walk.
   for (size_t idx : chosen) {
     AddReplicaToConfig(
-        ts_descs, idx, config, &already_selected, placement.member_type, per_table_state);
+        ts_descs, idx, config, already_selected, placement.member_type, per_table_state);
   }
   return Status::OK();
 }
@@ -14458,8 +14475,11 @@ Status CatalogManager::GetExpectedNumberOfReplicasForTable(
     const scoped_refptr<TableInfo>& table, int* num_live_replicas, int* num_read_replicas) {
   auto replication_info = GetTableReplicationInfoWithDefault(table);
   *num_live_replicas = GetNumReplicasOrGlobalReplicationFactor(replication_info.live_replicas());
+  const auto live_placement_uuid = VERIFY_RESULT(placement_uuid());
   for (const auto& read_replica_placement_info : replication_info.read_replicas()) {
-    *num_read_replicas += read_replica_placement_info.num_replicas();
+    if (IsPlaceableReadReplicaPlacement(read_replica_placement_info, live_placement_uuid)) {
+      *num_read_replicas += read_replica_placement_info.num_replicas();
+    }
   }
   return Status::OK();
 }

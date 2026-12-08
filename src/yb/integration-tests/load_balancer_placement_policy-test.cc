@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <numeric>
+#include <set>
+
 #include <gtest/gtest.h>
 
 #include "yb/client/client.h"
@@ -20,7 +22,9 @@
 #include "yb/client/table_creator.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/consensus/metadata.pb.h"
 
+#include "yb/integration-tests/cluster_itest_util.h"
 #include "yb/integration-tests/cluster_verifier.h"
 #include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/integration-tests/test_workload.h"
@@ -1281,7 +1285,173 @@ TEST_F(LoadBalancerReadReplicaPlacementPolicyYsqlTest, RemoveAndReAddReadReplica
   ASSERT_VECTORS_EQ(expected_counts_per_ts, counts_per_ts);
 }
 
-class TablespaceReadReplicaTest : public LoadBalancerReadReplicaPlacementPolicyYsqlTest {};
+class TablespaceReadReplicaTest : public LoadBalancerReadReplicaPlacementPolicyYsqlTest {
+ protected:
+  // Whether every tablet of the table has, in each replica's committed Raft config, exactly
+  // num_voters peers, all VOTERs on distinct tservers. False while a tablet is not yet running.
+  // The master must also expect exactly num_voters live and no read replicas.
+  Result<bool> TabletsHaveOnlyDistinctVoters(const TableId& table_id, int num_voters) {
+    auto proxy = GetMasterLeaderProxy<master::MasterClientProxy>();
+    master::GetTableLocationsRequestPB req;
+    req.mutable_table()->set_table_id(table_id);
+    req.set_require_tablets_running(true);
+    master::GetTableLocationsResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(kDefaultTimeout);
+    RETURN_NOT_OK(proxy.GetTableLocations(req, &resp, &rpc));
+    if (resp.has_error()) {
+      LOG(INFO) << "GetTableLocations: " << resp.error().ShortDebugString();
+      return false;
+    }
+    const auto ts_map = VERIFY_RESULT(itest::CreateTabletServerMap(external_mini_cluster()));
+    for (const auto& loc : resp.tablet_locations()) {
+      SCHECK_EQ(loc.expected_live_replicas(), num_voters, IllegalState, loc.ShortDebugString());
+      SCHECK_EQ(loc.expected_read_replicas(), 0, IllegalState, loc.ShortDebugString());
+      if (loc.replicas_size() != num_voters) {
+        LOG(INFO) << "Tablet " << loc.tablet_id() << " has " << loc.replicas_size()
+                  << " replicas reported to the master: " << loc.ShortDebugString();
+        return false;
+      }
+      for (const auto& replica : loc.replicas()) {
+        const auto& ts_uuid = replica.ts_info().permanent_uuid();
+        auto it = ts_map.find(ts_uuid);
+        SCHECK(it != ts_map.end(), IllegalState, Format("Unknown tserver $0", ts_uuid));
+        consensus::ConsensusStatePB cstate;
+        auto s = itest::GetConsensusState(
+            it->second.get(), loc.tablet_id(), consensus::CONSENSUS_CONFIG_COMMITTED,
+            kDefaultTimeout, &cstate);
+        if (!s.ok()) {
+          LOG(INFO) << "GetConsensusState for tablet " << loc.tablet_id() << " on " << ts_uuid
+                    << ": " << s;
+          return false;
+        }
+        const auto& config = cstate.config();
+        LOG(INFO) << "Tablet " << loc.tablet_id() << " committed config on " << ts_uuid << ": "
+                  << config.ShortDebugString();
+        std::set<std::string> peer_uuids;
+        for (const auto& peer : config.peers()) {
+          SCHECK(peer_uuids.insert(peer.permanent_uuid()).second, IllegalState,
+                 Format("Duplicate peer $0 in $1", peer.permanent_uuid(),
+                        config.ShortDebugString()));
+          SCHECK(peer.member_type() == consensus::PeerMemberType::VOTER, IllegalState,
+                 Format("Non-voter peer in $0", config.ShortDebugString()));
+        }
+        if (config.peers_size() != num_voters) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // A read_replica_placement on a cluster with no read-replica cluster, naming no placement_uuid
+  // or the live one, has no read-replica tservers to resolve to: the table gets only the voters of
+  // its replica_placement, and no observer on a live tserver.
+  void TestReadReplicaPlacementOnLiveUuid(
+      const std::string& live_placement_uuid, size_t num_extra_z0_tservers) {
+    const auto kDatabaseName = "yugabyte";
+    const auto kPgTable = "t";
+    ASSERT_OK(yb_admin_client_->ModifyPlacementInfo(
+        "c.r.z0,c.r.z1,c.r.z2", 3 /* replication_factor */, live_placement_uuid));
+    size_t num_tservers = num_tablet_servers();
+    for (size_t i = 0; i < num_extra_z0_tservers; ++i) {
+      AddNewTserverToZone("z0", ++num_tservers, live_placement_uuid);
+    }
+
+    master::MasterClusterClient cluster_client(
+        GetMasterLeaderProxy<master::MasterClusterProxy>());
+    auto cluster_config = ASSERT_RESULT(cluster_client.GetMasterClusterConfig());
+    ASSERT_EQ(cluster_config.replication_info().live_replicas().placement_uuid(),
+              live_placement_uuid);
+    ASSERT_EQ(cluster_config.replication_info().read_replicas_size(), 0);
+
+    DeleteTable();
+    auto pg_conn = ASSERT_RESULT(external_mini_cluster()->ConnectToDB());
+
+    // An empty read_replica_placement_uuid leaves placement_uuid out of the option.
+    const test::Tablespace tablespace(
+        "ts_rr_live_uuid",
+        /* numReplicas = */ 3,
+        {test::PlacementBlock("c", "r", "z0", 1), test::PlacementBlock("c", "r", "z1", 1),
+         test::PlacementBlock("c", "r", "z2", 1)},
+        {test::PlacementBlock("c", "r", "z0", 1)},
+        /* read_replica_num_replicas = */ 1,
+        /* read_replica_placement_uuid = */ live_placement_uuid);
+    if (live_placement_uuid.empty()) {
+      ASSERT_STR_NOT_CONTAINS(tablespace.CreateCmd(), "placement_uuid");
+    } else {
+      ASSERT_STR_CONTAINS(
+          tablespace.CreateCmd(), Format("\"placement_uuid\":\"$0\"", live_placement_uuid));
+    }
+    LOG(INFO) << "Creating tablespace: " << tablespace.CreateCmd();
+    ASSERT_OK(pg_conn.Execute(tablespace.CreateCmd()));
+
+    ASSERT_OK(pg_conn.ExecuteFormat(
+        "CREATE TABLE $0 (k INT PRIMARY KEY) TABLESPACE $1 SPLIT INTO 3 TABLETS",
+        kPgTable, tablespace.name));
+    const TableId table_id = ASSERT_RESULT(FindYsqlTableId(kDatabaseName, kPgTable));
+
+    ASSERT_OK(WaitFor(
+        [&] { return TabletsHaveOnlyDistinctVoters(table_id, 3); }, kDefaultTimeout,
+        "Tablets have only 3 distinct voters after CREATE TABLE"));
+
+    // Give the cluster balancer passes time to act on any replica it sees as misplaced.
+    SleepFor(MonoDelta::FromMilliseconds(5 * FLAGS_catalog_manager_bg_task_wait_ms));
+    WaitForLoadBalancerToBeIdle();
+    ASSERT_OK(WaitFor(
+        [&] { return TabletsHaveOnlyDistinctVoters(table_id, 3); }, kDefaultTimeout,
+        "Tablets have only 3 distinct voters after load balancing"));
+    auto counts_per_ts = ASSERT_RESULT(GetLoadOnTserversByTableId(table_id, num_tservers));
+    ASSERT_EQ(std::accumulate(counts_per_ts.begin(), counts_per_ts.end(), 0), 3 * 3);
+  }
+};
+
+// The live tservers have an empty placement uuid, so a read_replica_placement without one would
+// match them.
+TEST_F(TablespaceReadReplicaTest, ReadReplicaPlacementWithoutUuidOrReadReplicaCluster) {
+  TestReadReplicaPlacementOnLiveUuid(
+      /* live_placement_uuid = */ "", /* num_extra_z0_tservers = */ 0);
+}
+
+// As above, with a spare live tserver in z0 that an observer could take without duplicating a
+// peer; the live balancer pass would count it as a live replica.
+TEST_F(TablespaceReadReplicaTest, ReadReplicaPlacementWithoutUuidOrReadReplicaClusterSpareTs) {
+  TestReadReplicaPlacementOnLiveUuid(
+      /* live_placement_uuid = */ "", /* num_extra_z0_tservers = */ 1);
+}
+
+// Live tservers that carry a placement uuid, as clusters managed by YBA or yugabyted have.
+class TablespaceReadReplicaLiveUuidTest : public TablespaceReadReplicaTest {
+ protected:
+  void CustomizeExternalMiniCluster(ExternalMiniClusterOptions* opts) override {
+    TablespaceReadReplicaTest::CustomizeExternalMiniCluster(opts);
+    opts->extra_tserver_flags.push_back("--placement_uuid=" + kLivePlacementUuid);
+    // Tables on the tservers, system.transactions included, can only be created once the cluster
+    // config names the live placement uuid; see BeforeCreateTable.
+    opts->wait_for_tservers_to_accept_ysql_connections = false;
+  }
+
+  void BeforeCreateTable() override {
+    tools::ClusterAdminClient admin_client(
+        external_mini_cluster()->GetMasterAddresses(), kDefaultTimeout);
+    ASSERT_OK(admin_client.Init());
+    ASSERT_OK(admin_client.ModifyPlacementInfo(
+        "c.r.z0,c.r.z1,c.r.z2", 3 /* replication_factor */, kLivePlacementUuid));
+    ASSERT_OK(external_mini_cluster()->WaitForTabletServersToAcceptYSQLConnection(
+        MonoTime::Now() + kDefaultTimeout * 4));
+  }
+
+  const std::string kLivePlacementUuid = "live";
+};
+
+// A read_replica_placement naming the live placement uuid explicitly.
+TEST_F(TablespaceReadReplicaLiveUuidTest, ReadReplicaPlacementWithLiveUuid) {
+  TestReadReplicaPlacementOnLiveUuid(kLivePlacementUuid, /* num_extra_z0_tservers = */ 0);
+}
+
+TEST_F(TablespaceReadReplicaLiveUuidTest, ReadReplicaPlacementWithLiveUuidSpareTs) {
+  TestReadReplicaPlacementOnLiveUuid(kLivePlacementUuid, /* num_extra_z0_tservers = */ 1);
+}
 
 // Parameterized over whether the tablespace's read_replica_placement option specifies an
 // explicit placement_uuid (true) or omits it and relies on the master to auto-populate the
