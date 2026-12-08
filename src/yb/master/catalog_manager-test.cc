@@ -1027,6 +1027,51 @@ TEST(TestCatalogManager, IsPlaceableReadReplicaPlacement) {
   ASSERT_TRUE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, ""));
 }
 
+// The placement a read replica pass balances against: the one naming its cluster, else the first
+// other one, never one whose uuid is empty or the live one.
+TEST(TestCatalogManager, FindReadReplicaPlacement) {
+  const auto add_placement = [](ReplicationInfoPB* replication_info, const std::string& uuid,
+                                int num_replicas) {
+    auto* placement = replication_info->add_read_replicas();
+    placement->set_placement_uuid(uuid);
+    placement->set_num_replicas(num_replicas);
+  };
+  const auto num_replicas_of = [](const PlacementInfoPB* placement) {
+    return placement ? placement->num_replicas() : -1;
+  };
+
+  ReplicationInfoPB replication_info;
+  ASSERT_EQ(CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "rr", "live"), nullptr);
+
+  // Only placements that place nothing.
+  add_placement(&replication_info, "", 1);
+  add_placement(&replication_info, "live", 2);
+  for (const auto& uuid : {"rr", "", "live"}) {
+    ASSERT_EQ(CatalogManagerUtil::FindReadReplicaPlacement(replication_info, uuid, "live"),
+              nullptr) << uuid;
+  }
+
+  add_placement(&replication_info, "rr_old", 3);
+  add_placement(&replication_info, "rr", 4);
+  // The exact match.
+  ASSERT_EQ(num_replicas_of(
+      CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "rr", "live")), 4);
+  // The fallback skips the empty and the live uuid.
+  ASSERT_EQ(num_replicas_of(
+      CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "rr_new", "live")), 3);
+  // An empty or live uuid never matches a placement with that uuid.
+  ASSERT_EQ(num_replicas_of(
+      CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "", "live")), 3);
+  ASSERT_EQ(num_replicas_of(
+      CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "live", "live")), 3);
+
+  // With an empty live uuid, "live" is an ordinary read replica uuid.
+  ASSERT_EQ(num_replicas_of(
+      CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "live", "")), 2);
+  ASSERT_EQ(num_replicas_of(
+      CatalogManagerUtil::FindReadReplicaPlacement(replication_info, "rr_new", "")), 2);
+}
+
 // A read replica placement counts only if it places something: its uuid is neither empty nor the
 // live one, and names a read replica cluster.
 TEST(TestCatalogManager, GetExpectedNumberOfReplicas) {

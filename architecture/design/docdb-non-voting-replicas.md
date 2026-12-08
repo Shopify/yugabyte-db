@@ -58,7 +58,9 @@ The passes run in this order (`ClusterLoadBalancer::RunClusterBalancerPasses`):
 the placement whose uuid is the cluster's, else the first other one, which covers the window
 before a tablespace refresh rebinds a changed uuid. Placements whose uuid is empty or the live
 one are never returned. Without a placement the pass uses `num_replicas` 0, which removes the
-table's read replicas.
+table's read replicas. That includes a table whose only read replica placement has no uuid, as
+when a tablespace omits it and the cluster has more than one read replica cluster to fill it in
+from: such a placement places nothing at create time either.
 
 ### When the non-voting pass runs
 

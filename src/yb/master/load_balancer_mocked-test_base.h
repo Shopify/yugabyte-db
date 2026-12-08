@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <set>
 
 #include <gtest/gtest.h>
@@ -198,7 +199,7 @@ class LoadBalancerMockedBase : public YBTest {
         TabletReplica replica;
         NewReplica(
             ts_desc, tablet::RUNNING, ts_desc == leader_ts ? PeerRole::LEADER : PeerRole::FOLLOWER,
-            consensus::PeerMemberType::VOTER, &replica);
+            DefaultMemberType(*ts_desc), &replica);
         InsertOrDie(replica_map.get(), ts_desc->permanent_uuid(), replica);
       }
       tablet->SetReplicaLocations(replica_map);
@@ -328,6 +329,15 @@ class LoadBalancerMockedBase : public YBTest {
     PrepareTestState(ts_descs);
   }
 
+  // The member type a replica on the tserver has when the balancer places it: a voter on a live
+  // tserver, an observer on a read replica tserver. A replica of the other type there is counted
+  // by no pass.
+  consensus::PeerMemberType DefaultMemberType(const TSDescriptor& ts_desc) const {
+    return ts_desc.placement_uuid() == replication_info_.live_replicas().placement_uuid()
+        ? consensus::PeerMemberType::VOTER
+        : consensus::PeerMemberType::OBSERVER;
+  }
+
   // Methods to prepare the state of the current test.
   void PrepareTestState(const TSDescriptorVector& ts_descs) {
     // Clear old state.
@@ -357,8 +367,7 @@ class LoadBalancerMockedBase : public YBTest {
         auto ts_desc = ts_descs_[j];
         bool is_leader = i % ts_descs_.size() == j;
         PeerRole role = is_leader ? PeerRole::LEADER : PeerRole::FOLLOWER;
-        NewReplica(ts_desc, state, role, consensus::PeerMemberType::VOTER, &replica);
-        replica.member_type = consensus::PeerMemberType::VOTER;
+        NewReplica(ts_desc, state, role, DefaultMemberType(*ts_desc), &replica);
         InsertOrDie(replica_map.get(), ts_desc->permanent_uuid(), replica);
       }
       // Set the replica locations directly into the tablet map.
@@ -432,15 +441,18 @@ class LoadBalancerMockedBase : public YBTest {
       ASSERT_EQ(expected_to_ts, to_ts);
     }
   }
-  void AddRunningReplica(TabletInfo* tablet, const std::shared_ptr<TSDescriptor>& ts_desc,
-                         bool is_live = true,
-                         consensus::PeerMemberType member_type = consensus::PeerMemberType::VOTER) {
+  // Adds a follower of the tserver's default member type (see DefaultMemberType) unless
+  // member_type is given.
+  void AddRunningReplica(
+      TabletInfo* tablet, const std::shared_ptr<TSDescriptor>& ts_desc,
+      std::optional<consensus::PeerMemberType> member_type = std::nullopt) {
     std::shared_ptr<TabletReplicaMap> replicas =
       std::const_pointer_cast<TabletReplicaMap>(tablet->GetReplicaLocations());
 
     TabletReplica replica;
     NewReplica(
-        ts_desc, tablet::RaftGroupStatePB::RUNNING, PeerRole::FOLLOWER, member_type, &replica);
+        ts_desc, tablet::RaftGroupStatePB::RUNNING, PeerRole::FOLLOWER,
+        member_type.value_or(DefaultMemberType(*ts_desc)), &replica);
     InsertOrDie(replicas.get(), ts_desc->permanent_uuid(), replica);
     tablet->SetReplicaLocations(replicas);
   }

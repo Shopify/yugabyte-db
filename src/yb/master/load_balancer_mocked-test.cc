@@ -2245,6 +2245,35 @@ TEST_F(LoadBalancerTierMigrationTest, NoNewReplicaOnTserverWithoutTheTier) {
   ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
 }
 
+// A read replica placement whose uuid is empty (or the live one) places nothing, so the read
+// replica pass removes the table's read replicas, unless another placement of the table applies.
+TEST_F(LoadBalancerMockedTest, ReadReplicaPassIgnoresPlacementWithoutUuid) {
+  PrepareTestStateSingleAz();
+  ts_descs_.push_back(SetupTS("3333", "a", "rr"));
+  for (const auto& tablet : tablets_) {
+    AddRunningReplica(tablet.get(), ts_descs_[3]);
+  }
+  auto* placement_without_uuid = replication_info_.add_read_replicas();
+  placement_without_uuid->set_num_replicas(1);
+
+  StartRun();
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kReadOnly, "rr"));
+  ASSERT_EQ(GetTotalRunningTablets(), NumTablets());
+  ASSERT_EQ(GetTotalOverreplication(), NumTablets());
+  TabletId tablet_id;
+  TabletServerId from_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_EQ(from_ts, ts_descs_[3]->permanent_uuid());
+
+  // A placement with a stale uuid still applies until the next tablespace refresh.
+  auto* stale_placement = replication_info_.add_read_replicas();
+  stale_placement->set_placement_uuid("rr_old");
+  stale_placement->set_num_replicas(1);
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kReadOnly, "rr"));
+  ASSERT_EQ(GetTotalOverreplication(), 0);
+  ASSERT_EQ(GetTotalUnderReplication(), 0);
+}
+
 // Observers on live tservers: the live pass balances voters only, and the non-voting pass removes
 // the observers, since no table has a non-voting placement.
 class LoadBalancerNonVotingMockedTest : public LoadBalancerMockedTest {
@@ -2504,8 +2533,7 @@ TEST_F(LoadBalancerNonVotingMockedTest, NonVotingPassRunsOnlyWhenNeeded) {
   PrepareLiveTservers(3);
   ts_descs_.push_back(SetupTS("3333", "a", "rr"));
   for (const auto& tablet : tablets_) {
-    AddRunningReplica(tablet.get(), ts_descs_[3], /* is_live = */ false,
-                      consensus::PeerMemberType::OBSERVER);
+    AddRunningReplica(tablet.get(), ts_descs_[3]);
   }
   auto cluster_replication_info = ClusterReplicationInfo();
   auto* read_replicas = cluster_replication_info.add_read_replicas();
