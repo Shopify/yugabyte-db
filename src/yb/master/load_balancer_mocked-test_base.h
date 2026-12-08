@@ -49,7 +49,8 @@ class LoadBalancerMockedBase : public YBTest {
         replication_info_(cb_.replication_info_),
         pending_add_replica_tasks_(cb_.pending_add_replica_tasks_),
         pending_remove_replica_tasks_(cb_.pending_remove_replica_tasks_),
-        pending_stepdown_leader_tasks_(cb_.pending_stepdown_leader_tasks_) {}
+        pending_stepdown_leader_tasks_(cb_.pending_stepdown_leader_tasks_),
+        pending_add_replica_member_types_(cb_.pending_add_replica_member_types_) {}
 
   void SetUp() override {
     YBTest::SetUp();
@@ -102,6 +103,64 @@ class LoadBalancerMockedBase : public YBTest {
   void ResetLoadBalancerState() {
     cb_.global_state_ = std::make_unique<GlobalLoadState>();
     cb_.ResetTableStatePtr(cur_table_uuid_, nullptr);
+  }
+
+  // Starts a new cluster balancer run, with nothing recorded from earlier passes.
+  void StartRun() {
+    cb_.per_run_state_ = std::make_unique<PerRunState>(tablet_map_);
+  }
+
+  // Analyzes the current table as the next pass of the current run, of the given type.
+  Result<PendingTasks> AnalyzeTabletsInPass(
+      ReplicaType type, const std::string& placement_uuid = "") {
+    // Not through the current state: after a run, there is none.
+    cb_.options_.type = type;
+    cb_.options_.placement_uuid = placement_uuid;
+    cb_.per_run_state_->StartPass();
+    return ResetLoadBalancerAndAnalyzeTablets();
+  }
+
+  // One full cluster balancer run over every table, as RunClusterBalancer does it with this
+  // cluster replication info, recording the tasks sent in the mock.
+  void RunClusterBalancerPasses(const ReplicationInfoPB& cluster_replication_info)
+      NO_THREAD_SAFETY_ANALYSIS {
+    std::vector<TableInfoPtr> tables;
+    for (const auto& table : tables_.GetAllTables()) {
+      tables.push_back(table);
+    }
+    cb_.RunClusterBalancerPasses(cluster_replication_info, tables, tablet_map_);
+    // The table states point at the run's options, which are gone now.
+    cb_.ResetGlobalState(/* initialize_ts_descs = */ false);
+  }
+
+  uint64_t NonVotingPassCount() const { return cb_.TEST_non_voting_pass_count(); }
+
+  bool NonVotingPassNeeded() const { return cb_.per_run_state_->non_voting_pass_needed_; }
+
+  void ClearTasksSent() {
+    cb_.adds_sent_.clear();
+    cb_.removes_sent_.clear();
+    cb_.leader_moves_sent_.clear();
+  }
+
+  TabletServerId SelectBestLeaderAfterStepdown(
+      const TabletId& tablet_id, const TabletServerId& ts_to_exclude) {
+    return cb_.SelectBestLeaderAfterStepdown(tablet_id, ts_to_exclude);
+  }
+
+  size_t GetTotalUnderReplication() {
+    return cb_.get_total_under_replication();
+  }
+
+  // Sets the member type of the tablet's replica on the tserver.
+  void SetReplicaMemberType(
+      TabletInfo* tablet, const TabletServerId& ts_uuid, consensus::PeerMemberType member_type) {
+    auto replicas = std::make_shared<TabletReplicaMap>(*tablet->GetReplicaLocations());
+    auto it = replicas->find(ts_uuid);
+    ASSERT_NE(it, replicas->end());
+    ASSERT_NE(it->second.role, PeerRole::LEADER) << "Only a voter can lead";
+    it->second.member_type = member_type;
+    tablet->SetReplicaLocations(replicas);
   }
 
   // Analyzes `table` into the same global state as the current table, so the global load and
@@ -374,14 +433,14 @@ class LoadBalancerMockedBase : public YBTest {
     }
   }
   void AddRunningReplica(TabletInfo* tablet, const std::shared_ptr<TSDescriptor>& ts_desc,
-                         bool is_live = true) {
+                         bool is_live = true,
+                         consensus::PeerMemberType member_type = consensus::PeerMemberType::VOTER) {
     std::shared_ptr<TabletReplicaMap> replicas =
       std::const_pointer_cast<TabletReplicaMap>(tablet->GetReplicaLocations());
 
     TabletReplica replica;
     NewReplica(
-        ts_desc, tablet::RaftGroupStatePB::RUNNING, PeerRole::FOLLOWER,
-        consensus::PeerMemberType::VOTER, &replica);
+        ts_desc, tablet::RaftGroupStatePB::RUNNING, PeerRole::FOLLOWER, member_type, &replica);
     InsertOrDie(replicas.get(), ts_desc->permanent_uuid(), replica);
     tablet->SetReplicaLocations(replicas);
   }
@@ -527,6 +586,7 @@ class LoadBalancerMockedBase : public YBTest {
   TabletToTabletServerMap& pending_add_replica_tasks_;
   TabletToTabletServerMap& pending_remove_replica_tasks_;
   TabletToTabletServerMap& pending_stepdown_leader_tasks_;
+  TabletToMemberTypeMap& pending_add_replica_member_types_;
 };
 
 } // namespace master

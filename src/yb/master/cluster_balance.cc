@@ -144,6 +144,10 @@ DEFINE_test_flag(int32, load_balancer_wait_ms, 0,
                  "For testing purposes, number of milliseconds to wait at the start of a cluster "
                  "balancer iteration.");
 
+DEFINE_test_flag(bool, load_balancer_always_run_non_voting_pass, false,
+                 "Run the non-voting cluster balancer pass in every run, even when the live pass "
+                 "found no observer on a live tserver.");
+
 DEFINE_test_flag(int32, load_balancer_wait_after_count_pending_tasks_ms, 0,
                  "For testing purposes, number of milliseconds to wait after counting and "
                  "finding pending tasks.");
@@ -288,24 +292,36 @@ void ClusterLoadBalancer::InitTablespaceManager() {
 Status ClusterLoadBalancer::PopulateReplicationInfo(
     const scoped_refptr<TableInfo>& table, const ReplicationInfoPB& replication_info) {
 
-  bool has_read_replicas = true;
-  if (state_->options_->type == ReplicaType::kLive) {
-    state_->placement_.CopyFrom(replication_info.live_replicas());
-  } else if (state_->options_->type == ReplicaType::kReadOnly) {
-    if (replication_info.read_replicas_size() == 0) {
-      // The table has no read replicas configured. Set num_replicas to 0 so that any existing
-      // read replicas are detected as over-replicated and removed. This handles the case where
-      // a table is moved to a tablespace without read replica placement.
-      has_read_replicas = false;
+  bool has_placement = true;
+  switch (state_->options_->type) {
+    case ReplicaType::kLive:
+      state_->placement_.CopyFrom(replication_info.live_replicas());
+      break;
+    case ReplicaType::kNonVoting:
+      // No table has a non-voting placement, so every observer on a live tserver is surplus and
+      // is removed, as for read replicas of a table without a read replica placement below.
+      has_placement = false;
       state_->placement_.Clear();
       state_->placement_.set_num_replicas(0);
-    } else {
-      state_->placement_.CopyFrom(GetReadOnlyPlacementFromUuid(replication_info));
+      break;
+    case ReplicaType::kReadOnly: {
+      const auto* placement = GetReadOnlyPlacementFromUuid(replication_info);
+      if (!placement) {
+        // The table has no (placeable) read replicas configured. Set num_replicas to 0 so that
+        // any existing read replicas are detected as over-replicated and removed. This handles
+        // the case where a table is moved to a tablespace without read replica placement.
+        has_placement = false;
+        state_->placement_.Clear();
+        state_->placement_.set_num_replicas(0);
+      } else {
+        state_->placement_.CopyFrom(*placement);
+      }
+      break;
     }
   }
-  // Apply default replication factor if not set, but only if the table has read replicas
-  // configured (i.e., we don't want to override an explicit 0 setting).
-  if (state_->placement_.num_replicas() == 0 && has_read_replicas) {
+  // Apply default replication factor if not set, but only if the table has a placement for this
+  // pass (i.e., we don't want to override an explicit 0 setting).
+  if (state_->placement_.num_replicas() == 0 && has_placement) {
     state_->placement_.set_num_replicas(FLAGS_replication_factor);
   }
   if (state_->placement_.placement_blocks().empty()) {
@@ -314,8 +330,10 @@ Status ClusterLoadBalancer::PopulateReplicationInfo(
   }
   state_->CachePlacementBlockMaxReplicas();
 
+  // Only voters lead, so leader preferences matter only to the live pass.
   bool is_txn_table = table->GetTableType() == TRANSACTION_STATUS_TABLE_TYPE;
-  state_->use_preferred_zones_ = !is_txn_table || FLAGS_transaction_tables_use_preferred_zones;
+  state_->use_preferred_zones_ = state_->options_->type == ReplicaType::kLive &&
+                                 (!is_txn_table || FLAGS_transaction_tables_use_preferred_zones);
   if (state_->use_preferred_zones_) {
     GetAllAffinitizedZones(replication_info, &state_->affinitized_zones_);
   }
@@ -448,6 +466,7 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   VLOG(2) << "Cluster balancer options: " << options->ToString();
 
   ResetGlobalState();
+  per_run_state_->StartPass();
 
   if (!FLAGS_transaction_tables_use_preferred_zones) {
     VLOG(1) << "FLAGS_transaction_tables_use_preferred_zones is not set. "
@@ -461,10 +480,6 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   }
 
   InitTablespaceManager();
-
-  int remaining_adds = options->kMaxConcurrentAdds;
-  int remaining_removals = options->kMaxConcurrentRemovals;
-  int remaining_leader_moves = options->kMaxConcurrentLeaderMoves;
 
   // Loop over all tables to get the count of pending tasks.
   // Whether any analyzed table's placement names a storage tier, for the tier step's loop guard.
@@ -554,9 +569,13 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
     }
   }
 
-  set_remaining(pending_add_replica_tasks, &remaining_adds);
-  set_remaining(pending_remove_replica_tasks, &remaining_removals);
-  set_remaining(pending_stepdown_leader_tasks, &remaining_leader_moves);
+  // The add, remove and leader move limits hold across all the passes of the run.
+  per_run_state_->InitBudgetsOnce(
+      *options, pending_add_replica_tasks, pending_remove_replica_tasks,
+      pending_stepdown_leader_tasks);
+  int& remaining_adds = per_run_state_->remaining_adds_;
+  int& remaining_removals = per_run_state_->remaining_removals_;
+  int& remaining_leader_moves = per_run_state_->remaining_leader_moves_;
 
   // At the start of the run, report cluster balancer state that might prevent it from running
   // smoothly.
@@ -731,6 +750,11 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
       continue;
     }
 
+    // Only voters lead, and only the live pass counts them.
+    if (state_->options_->type != ReplicaType::kLive) {
+      continue;
+    }
+
     // Handle tablet servers with too many leaders.
     // Check the current pending tasks per table to ensure we don't trigger the same task.
     size_t table_remaining_leader_moves = state_->options_->kMaxConcurrentLeaderMovesPerTable;
@@ -855,34 +879,43 @@ void ClusterLoadBalancer::RunClusterBalancer(
   epoch_ = epoch;
   ++tier_migration_run_;
   SysClusterConfigEntryPB config = CHECK_RESULT(catalog_manager_->GetClusterConfig());
-
-  std::unique_ptr<Options> options_unique_ptr =
-      std::make_unique<Options>();
-  Options* options_ent = options_unique_ptr.get();
-  // First, we load balance the live cluster.
-  options_ent->type = ReplicaType::kLive;
-  if (config.replication_info().live_replicas().has_placement_uuid()) {
-    options_ent->placement_uuid = config.replication_info().live_replicas().placement_uuid();
-    options_ent->live_placement_uuid = options_ent->placement_uuid;
-  } else {
-    options_ent->placement_uuid = "";
-    options_ent->live_placement_uuid = "";
-  }
-  per_run_state_ = std::make_unique<PerRunState>(tablet_map);
-  RunClusterBalancerWithOptions(options_ent, tables, tablet_map);
-
-  // Then, we balance all read-only clusters.
-  options_ent->type = ReplicaType::kReadOnly;
-  for (int i = 0; i < config.replication_info().read_replicas_size(); i++) {
-    const PlacementInfoPB& read_only_cluster = config.replication_info().read_replicas(i);
-    options_ent->placement_uuid = read_only_cluster.placement_uuid();
-    RunClusterBalancerWithOptions(options_ent, tables, tablet_map);
-  }
+  RunClusterBalancerPasses(config.replication_info(), tables, tablet_map);
 
   if (IsLoadBalancerEnabled()) {
     PruneTierMigrationsAwaitingReport();
   }
   UpdatePerRunMetrics();
+}
+
+void ClusterLoadBalancer::RunClusterBalancerPasses(
+    const ReplicationInfoPB& cluster_replication_info, const std::vector<TableInfoPtr>& tables,
+    const TabletInfoMap& tablet_map) {
+  Options options;
+  options.type = ReplicaType::kLive;
+  options.live_placement_uuid = cluster_replication_info.live_replicas().placement_uuid();
+  options.placement_uuid = options.live_placement_uuid;
+  per_run_state_ = std::make_unique<PerRunState>(tablet_map);
+  RunClusterBalancerWithOptions(&options, tables, tablet_map);
+
+  // The non-voting pass runs after the live pass, which tells it whether there is anything to do,
+  // and before the read replica passes, which never touch the live tservers.
+  if (per_run_state_->non_voting_pass_needed_ ||
+      PREDICT_FALSE(FLAGS_TEST_load_balancer_always_run_non_voting_pass)) {
+    options.type = ReplicaType::kNonVoting;
+    ++non_voting_pass_count_;
+    RunClusterBalancerWithOptions(&options, tables, tablet_map);
+  }
+
+  options.type = ReplicaType::kReadOnly;
+  for (const auto& read_only_cluster : cluster_replication_info.read_replicas()) {
+    // The cluster config rejects these, and a pass for one would balance the live tservers.
+    if (!CatalogManagerUtil::IsPlaceableReadReplicaPlacement(
+            read_only_cluster, options.live_placement_uuid)) {
+      continue;
+    }
+    options.placement_uuid = read_only_cluster.placement_uuid();
+    RunClusterBalancerWithOptions(&options, tables, tablet_map);
+  }
 }
 
 MonoTime ClusterLoadBalancer::LastRunTime() const {
@@ -945,6 +978,7 @@ void ClusterLoadBalancer::ReportUnusualClusterBalancerState() const {
 
 void ClusterLoadBalancer::ResetGlobalState(bool initialize_ts_descs) {
   per_table_states_.clear();
+  state_ = nullptr;
   global_state_ = std::make_unique<GlobalLoadState>();
   global_state_->drive_aware_ = FLAGS_load_balancer_drive_aware;
   if (initialize_ts_descs) {
@@ -958,6 +992,7 @@ void ClusterLoadBalancer::ResetGlobalState(bool initialize_ts_descs) {
 void ClusterLoadBalancer::ResetTableStatePtr(const TableId& table_id, Options* options) {
   auto table_state = std::make_unique<PerTableLoadState>(global_state_.get());
   table_state->options_ = options;
+  table_state->per_run_state_ = per_run_state_.get();
   state_ = table_state.get();
   per_table_states_[table_id] = std::move(table_state);
 
@@ -1027,13 +1062,24 @@ Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
   // Since leader load is only needed to rebalance leaders, we keep the sorting separate.
   state_->SortLeaderLoad();
 
+  // A pending add or remove counts in the pass that balances the replica it adds or removes. In
+  // any other pass it only holds the tablet's config: Raft takes one change at a time.
+  const auto& pending_add_member_types = state_->pending_add_replica_member_types_[table->id()];
   for (const auto& tablet : tablets) {
     const auto& tablet_id = tablet->id();
     if (state_->pending_remove_replica_tasks_[table->id()].count(tablet_id) > 0) {
       const auto& from_ts = state_->pending_remove_replica_tasks_[table->id()][tablet_id];
-      VLOG(3) << Format("Adding pending remove replica task for tablet $0 from TS $1", tablet_id,
-          from_ts);
-      RETURN_NOT_OK(state_->RemoveReplica(tablet_id, from_ts));
+      const auto replicas = tablet->GetReplicaLocations();
+      const auto replica_it = replicas->find(from_ts);
+      if (replica_it == replicas->end() || !state_->ShouldSkipReplica(replica_it->second)) {
+        VLOG(3) << Format("Adding pending remove replica task for tablet $0 from TS $1", tablet_id,
+            from_ts);
+        RETURN_NOT_OK(state_->RemoveReplica(tablet_id, from_ts));
+      } else {
+        VLOG(3) << Format("Tablet $0 has another pass's remove pending from TS $1", tablet_id,
+            from_ts);
+        state_->tablets_with_other_pass_tasks_.insert(tablet_id);
+      }
     }
     if (state_->pending_stepdown_leader_tasks_[table->id()].count(tablet_id) > 0) {
       const auto& tablet_meta = state_->per_tablet_meta_[tablet_id];
@@ -1046,9 +1092,16 @@ Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
     }
     if (state_->pending_add_replica_tasks_[table->id()].count(tablet_id) > 0) {
       const auto& to_ts = state_->pending_add_replica_tasks_[table->id()][tablet_id];
-      VLOG(3) << Format("Adding pending add replica task for tablet $0 to TS $1", tablet_id,
-          to_ts);
-      RETURN_NOT_OK(state_->AddReplica(tablet->id(), to_ts));
+      const auto member_type = FindWithDefault(
+          pending_add_member_types, tablet_id, consensus::PeerMemberType::UNKNOWN_MEMBER_TYPE);
+      if (state_->IsPendingAddForRun(to_ts, member_type)) {
+        VLOG(3) << Format("Adding pending add replica task for tablet $0 to TS $1", tablet_id,
+            to_ts);
+        RETURN_NOT_OK(state_->AddReplica(tablet->id(), to_ts));
+      } else {
+        VLOG(3) << Format("Tablet $0 has another pass's add pending to TS $1", tablet_id, to_ts);
+        state_->tablets_with_other_pass_tasks_.insert(tablet_id);
+      }
     }
   }
 
@@ -1731,6 +1784,10 @@ Result<bool> ClusterLoadBalancer::HandleRemoveReplicas(
   for (const auto& tablet_id : state_->tablets_over_replicated_) {
     VLOG(3) << "Tablet " << tablet_id << " is over-replicated, proceeding"
             << " to remove replicas";
+    if (state_->IsConfigChangeBlocked(tablet_id)) {
+      VLOG(3) << "Tablet " << tablet_id << " has a config change from another pass";
+      continue;
+    }
     // Skip if there is a pending ADD_SERVER or if we can't find the tablet.
     if (ResultToValue(IsConfigMemberInTransitionMode(tablet_id), true) ||
         state_->per_tablet_meta_[tablet_id].starting > 0) {
@@ -1773,6 +1830,10 @@ Result<bool> ClusterLoadBalancer::HandleRemoveIfWrongPlacement(
             << ", finding a suitable replica to remove";
     // Skip this tablet if it is not over-replicated.
     if (!state_->tablets_over_replicated_.count(tablet_id)) {
+      continue;
+    }
+    if (state_->IsConfigChangeBlocked(tablet_id)) {
+      VLOG(3) << "Tablet " << tablet_id << " has a config change from another pass";
       continue;
     }
     // Skip if there is a pending ADD_SERVER or if we can't find the tablet.
@@ -1906,6 +1967,7 @@ Status ClusterLoadBalancer::AddOrMoveReplica(
         tablet_id, from_ts, to_ts);
   }
   RETURN_NOT_OK(SendAddReplica(tablet_opt->get(), to_ts, reason));
+  per_run_state_->RecordAdd(tablet_id, to_ts);
   return state_->AddReplica(tablet_id, to_ts);
 }
 
@@ -1936,6 +1998,7 @@ Status ClusterLoadBalancer::RemoveReplica(
   } else {
     RETURN_NOT_OK(SendRemoveReplica(tablet_opt->get(), ts_uuid, reason));
   }
+  per_run_state_->RecordRemove(tablet_id, ts_uuid);
   return state_->RemoveReplica(tablet_id, ts_uuid);
 }
 
@@ -2122,6 +2185,7 @@ Status ClusterLoadBalancer::CountPendingTasks(const TableInfoPtr& table,
   auto& table_uuid = table->id();
   GetPendingTasks(table,
                   &state_->pending_add_replica_tasks_[table_uuid],
+                  &state_->pending_add_replica_member_types_[table_uuid],
                   &state_->pending_remove_replica_tasks_[table_uuid],
                   &state_->pending_stepdown_leader_tasks_[table_uuid],
                   &state_->pending_tier_migration_tasks_);
@@ -2129,7 +2193,15 @@ Status ClusterLoadBalancer::CountPendingTasks(const TableInfoPtr& table,
   *pending_add_replica_tasks += state_->pending_add_replica_tasks_[table_uuid].size();
   *pending_remove_replica_tasks += state_->pending_remove_replica_tasks_[table_uuid].size();
   *pending_stepdown_leader_tasks += state_->pending_stepdown_leader_tasks_[table_uuid].size();
+  const auto& add_member_types = state_->pending_add_replica_member_types_[table_uuid];
   for (const auto& [tablet_id, ts_uuid] : state_->pending_add_replica_tasks_[table_uuid]) {
+    // Another pass's add is not this pass's load (see AnalyzeTablets).
+    if (!state_->IsPendingAddForRun(
+            ts_uuid, FindWithDefault(
+                         add_member_types, tablet_id,
+                         consensus::PeerMemberType::UNKNOWN_MEMBER_TYPE))) {
+      continue;
+    }
     RETURN_NOT_OK(state_->AddStartingTablet(tablet_id, ts_uuid));
   }
   // A pending AlterTabletTier is a migration in flight that no replica reports yet, and so is one
@@ -2151,6 +2223,7 @@ Status ClusterLoadBalancer::CountPendingTasks(const TableInfoPtr& table,
 
 void ClusterLoadBalancer::GetPendingTasks(const TableInfoPtr& table,
                                           TabletToTabletServerMap* add_replica_tasks,
+                                          TabletToMemberTypeMap* add_replica_member_types,
                                           TabletToTabletServerMap* remove_replica_tasks,
                                           TabletToTabletServerMap* stepdown_leader_tasks,
                                           TabletToTabletServersMap* tier_migration_tasks) {
@@ -2171,6 +2244,8 @@ void ClusterLoadBalancer::GetPendingTasks(const TableInfoPtr& table,
     TabletToTabletServerMap* output_map = nullptr;
     if (task->type() == server::MonitoredTaskType::kAddServer) {
       output_map = add_replica_tasks;
+      auto add_task = static_cast<AsyncAddServerTask*>(task.get());
+      (*add_replica_member_types)[add_task->tablet_id()] = add_task->member_type();
     } else if (task->type() == server::MonitoredTaskType::kRemoveServer) {
       output_map = remove_replica_tasks;
     } else if (task->type() == server::MonitoredTaskType::kTryStepDown) {
@@ -2394,11 +2469,14 @@ Status ClusterLoadBalancer::SendMoveLeader(
 }
 
 consensus::PeerMemberType ClusterLoadBalancer::GetDefaultMemberType() {
-  if (state_->options_->type == ReplicaType::kLive) {
-    return consensus::PeerMemberType::PRE_VOTER;
-  } else {
-    return consensus::PeerMemberType::PRE_OBSERVER;
+  switch (state_->options_->type) {
+    case ReplicaType::kLive:
+      return consensus::PeerMemberType::PRE_VOTER;
+    case ReplicaType::kNonVoting: FALLTHROUGH_INTENDED;
+    case ReplicaType::kReadOnly:
+      return consensus::PeerMemberType::PRE_OBSERVER;
   }
+  FATAL_INVALID_ENUM_VALUE(ReplicaType, state_->options_->type);
 }
 
 Result<bool> ClusterLoadBalancer::IsConfigMemberInTransitionMode(const TabletId& tablet_id) const {
@@ -2412,14 +2490,10 @@ Result<bool> ClusterLoadBalancer::IsConfigMemberInTransitionMode(const TabletId&
   return CountVotersInTransition(config) != 0;
 }
 
-const PlacementInfoPB& ClusterLoadBalancer::GetReadOnlyPlacementFromUuid(
+const PlacementInfoPB* ClusterLoadBalancer::GetReadOnlyPlacementFromUuid(
     const ReplicationInfoPB& replication_info) const {
-  // The caller checked that the table has a read replica placement.
-  const auto* placement = CatalogManagerUtil::FindReadReplicaPlacement(
-      replication_info, state_->options_->placement_uuid);
-  CHECK(placement != nullptr) << "No read replica placement in "
-                              << replication_info.ShortDebugString();
-  return *placement;
+  return CatalogManagerUtil::FindReadReplicaPlacement(
+      replication_info, state_->options_->placement_uuid, state_->options_->live_placement_uuid);
 }
 
 const PlacementInfoPB& ClusterLoadBalancer::GetLiveClusterPlacementInfo() const {

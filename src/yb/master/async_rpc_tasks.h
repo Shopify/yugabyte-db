@@ -526,6 +526,8 @@ class AsyncAddServerTask : public AsyncChangeConfigTask {
 
   bool started_by_lb() const override { return true; }
 
+  consensus::PeerMemberType member_type() const { return member_type_; }
+
  protected:
   Status PrepareRequest(int attempt) override;
 

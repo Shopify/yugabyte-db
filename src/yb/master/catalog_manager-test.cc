@@ -979,6 +979,106 @@ TEST(TestCatalogManager, PlaceReplicasOverlappingPlacementsFail) {
   ASSERT_EQ(PeerUuids(config), (std::vector<TabletServerId>{"a000", "b000", "c000"}));
 }
 
+// Only a voter can win the initial election, so an observer is never the protege, even with the
+// lowest protege load.
+TEST(TestCatalogManager, SelectProtegeForTabletPicksOnlyVoters) {
+  scoped_refptr<TableInfo> table(new TableInfo(CURRENT_TEST_NAME(), /* colocated */ false));
+  std::vector<TabletInfoPtr> tablets;
+  ASSERT_OK(CreateTable({}, 3 /* num_replicas */, false /* setup_placement */, table.get(),
+                        &tablets));
+  const auto& tablet = tablets[0];
+
+  CMGlobalLoadState global_state;
+  global_state.per_ts_replica_load_ = {{"0000", 0}, {"1111", 0}, {"2222", 0}, {"3333", 0}};
+  global_state.per_ts_protege_load_ = {{"0000", 5}, {"1111", 3}, {"2222", 4}, {"3333", 0}};
+
+  consensus::RaftConfigPB config;
+  const auto add_peer = [&config](const std::string& uuid, PeerMemberType member_type) {
+    auto* peer = config.add_peers();
+    peer->set_permanent_uuid(uuid);
+    peer->set_member_type(member_type);
+  };
+  add_peer("0000", PeerMemberType::VOTER);
+  add_peer("3333", PeerMemberType::OBSERVER);
+  add_peer("1111", PeerMemberType::VOTER);
+  add_peer("2222", PeerMemberType::VOTER);
+
+  ASSERT_OK(CatalogManager::SelectProtegeForTablet(tablet, &config, &global_state));
+  ASSERT_EQ(tablet->InitiaLeaderElectionProtege(), "1111");
+  ASSERT_EQ(global_state.per_ts_protege_load_["1111"], 4);
+  ASSERT_EQ(global_state.per_ts_protege_load_["3333"], 0);
+
+  consensus::RaftConfigPB observers_only;
+  observers_only.add_peers()->CopyFrom(config.peers(1));
+  ASSERT_TRUE(CatalogManager::SelectProtegeForTablet(tablet, &observers_only, &global_state)
+                  .IsNotFound());
+}
+
+TEST(TestCatalogManager, IsPlaceableReadReplicaPlacement) {
+  PlacementInfoPB placement;
+  ASSERT_FALSE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, ""));
+  ASSERT_FALSE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, "live"));
+  placement.set_placement_uuid("");
+  ASSERT_FALSE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, "live"));
+  placement.set_placement_uuid("live");
+  ASSERT_FALSE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, "live"));
+  placement.set_placement_uuid("rr");
+  ASSERT_TRUE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, "live"));
+  ASSERT_TRUE(CatalogManagerUtil::IsPlaceableReadReplicaPlacement(placement, ""));
+}
+
+// A read replica placement counts only if it places something: its uuid is neither empty nor the
+// live one, and names a read replica cluster.
+TEST(TestCatalogManager, GetExpectedNumberOfReplicas) {
+  ReplicationInfoPB cluster;
+  cluster.mutable_live_replicas()->set_placement_uuid("live");
+  cluster.mutable_live_replicas()->set_num_replicas(3);
+  cluster.add_read_replicas()->set_placement_uuid("rr");
+  cluster.add_read_replicas()->set_placement_uuid("rr2");
+
+  const auto expected = [&cluster](const std::optional<std::string>& read_replica_uuid) {
+    ReplicationInfoPB table;
+    table.mutable_live_replicas()->set_num_replicas(5);
+    if (read_replica_uuid) {
+      auto* read_replicas = table.add_read_replicas();
+      read_replicas->set_placement_uuid(*read_replica_uuid);
+      read_replicas->set_num_replicas(2);
+    }
+    int num_live_replicas = 0;
+    int num_read_replicas = 0;
+    CatalogManagerUtil::GetExpectedNumberOfReplicas(
+        table, cluster, &num_live_replicas, &num_read_replicas);
+    return std::make_pair(num_live_replicas, num_read_replicas);
+  };
+
+  ASSERT_EQ(expected(std::nullopt), std::make_pair(5, 0));
+  ASSERT_EQ(expected(""), std::make_pair(5, 0));
+  ASSERT_EQ(expected("live"), std::make_pair(5, 0));
+  ASSERT_EQ(expected("unknown"), std::make_pair(5, 0));
+  ASSERT_EQ(expected("rr"), std::make_pair(5, 2));
+  ASSERT_EQ(expected("rr2"), std::make_pair(5, 2));
+
+  // Every placeable placement that names a read replica cluster counts.
+  ReplicationInfoPB table;
+  table.mutable_live_replicas()->set_num_replicas(3);
+  for (const auto& uuid : {"rr", "", "rr2", "unknown"}) {
+    auto* read_replicas = table.add_read_replicas();
+    read_replicas->set_placement_uuid(uuid);
+    read_replicas->set_num_replicas(1);
+  }
+  int num_live_replicas = 0;
+  int num_read_replicas = 0;
+  CatalogManagerUtil::GetExpectedNumberOfReplicas(
+      table, cluster, &num_live_replicas, &num_read_replicas);
+  ASSERT_EQ(num_live_replicas, 3);
+  ASSERT_EQ(num_read_replicas, 2);
+
+  // With an empty live uuid, the empty read replica uuid is the live one.
+  cluster.mutable_live_replicas()->clear_placement_uuid();
+  ASSERT_EQ(expected(""), std::make_pair(5, 0));
+  ASSERT_EQ(expected("rr"), std::make_pair(5, 2));
+}
+
 TEST(TestCatalogManager, PerTableLoadStateInitRequiresEveryTs) {
   TSDescriptorVector ts_descs = {SetupTS("0000", "a"), SetupTS("1111", "a")};
   CMGlobalLoadState global_state;

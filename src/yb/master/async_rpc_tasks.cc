@@ -19,6 +19,7 @@
 #include "yb/consensus/consensus_meta.h"
 
 #include "yb/master/async_rpc_tasks_base.h"
+#include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_util.h"
 #include "yb/master/master.h"
 #include "yb/master/master_cluster.proxy.h"
@@ -97,8 +98,12 @@ std::string TargetStorageTierForPeer(
       if (!ts_desc.ok()) {
         return std::string();
       }
+      const auto live_placement_uuid = master->catalog_manager_impl()->placement_uuid();
+      if (!live_placement_uuid.ok()) {
+        return std::string();
+      }
       const auto* placement = CatalogManagerUtil::FindReadReplicaPlacement(
-          replication_info, (*ts_desc)->placement_uuid());
+          replication_info, (*ts_desc)->placement_uuid(), *live_placement_uuid);
       return placement ? placement->storage_tier() : std::string();
     }
     return replication_info.live_replicas().storage_tier();

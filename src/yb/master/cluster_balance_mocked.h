@@ -18,8 +18,10 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
     options_.kAllowLimitStartingTablets = false;
     options_.kAllowLimitOverReplicatedTablets = false;
 
+    per_run_state_ = std::make_unique<PerRunState>(tablet_map_);
     auto table_state = std::make_unique<PerTableLoadState>(global_state_.get());
     table_state->options_ = &options_;
+    table_state->per_run_state_ = per_run_state_.get();
     state_ = table_state.get();
     per_table_states_[table_id] = std::move(table_state);
     ResetOptions();
@@ -64,29 +66,52 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
     }
   }
 
+  // A task the balancer sent, and the pass that sent it.
+  struct TaskSent {
+    TabletId tablet_id;
+    TabletServerId ts_uuid;
+    ReplicaType pass;
+    consensus::PeerMemberType member_type = consensus::PeerMemberType::UNKNOWN_MEMBER_TYPE;
+  };
+  struct LeaderMoveSent {
+    TabletId tablet_id;
+    TabletServerId from_ts;
+    TabletServerId to_ts;
+    bool also_remove_replica;
+    ReplicaType pass;
+  };
+
   Status SendAddReplica(
       const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& reason)
       override {
+    adds_sent_.push_back(
+        {tablet->tablet_id(), ts_uuid, state_->options_->type, GetDefaultMemberType()});
     return Status::OK();
   }
   Status SendRemoveReplica(
       const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& reason)
       override {
+    removes_sent_.push_back({tablet->tablet_id(), ts_uuid, state_->options_->type});
     return Status::OK();
   }
   Status SendMoveLeader(
       const TabletInfoPtr& tablet, const TabletServerId& ts_uuid,
       bool also_remove_replica, const std::string& reason,
       const TabletServerId& new_leader_ts_uuid) override {
+    leader_moves_sent_.push_back(
+        {tablet->tablet_id(), ts_uuid, new_leader_ts_uuid, also_remove_replica,
+         state_->options_->type});
     return Status::OK();
   }
 
   void GetPendingTasks(const TableInfoPtr& table,
                        TabletToTabletServerMap* pending_add_replica_tasks,
+                       TabletToMemberTypeMap* pending_add_replica_member_types,
                        TabletToTabletServerMap* pending_remove_replica_tasks,
                        TabletToTabletServerMap* pending_stepdown_leader_tasks,
                        TabletToTabletServersMap* pending_tier_migration_tasks) override {
     *pending_add_replica_tasks = pending_add_replica_tasks_;
+    *pending_add_replica_member_types = pending_add_replica_member_types_;
     *pending_remove_replica_tasks = pending_remove_replica_tasks_;
     *pending_stepdown_leader_tasks = pending_stepdown_leader_tasks_;
     *pending_tier_migration_tasks = pending_tier_migration_tasks_;
@@ -105,11 +130,12 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
   }
 
   void ResetTableStatePtr(const TableId& table_id, Options* options) override {
-    if (state_) {
-      options = state_->options_;
+    if (!options) {
+      options = state_ ? state_->options_ : &options_;
     }
     auto table_state = std::make_unique<PerTableLoadState>(global_state_.get());
     table_state->options_ = options;
+    table_state->per_run_state_ = per_run_state_.get();
     table_state->check_ts_liveness_ = false;
     state_ = table_state.get();
 
@@ -136,10 +162,14 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
   BlacklistPB blacklist_;
   BlacklistPB leader_blacklist_;
   TabletToTabletServerMap pending_add_replica_tasks_;
+  TabletToMemberTypeMap pending_add_replica_member_types_;
   TabletToTabletServerMap pending_remove_replica_tasks_;
   TabletToTabletServerMap pending_stepdown_leader_tasks_;
   TabletToTabletServersMap pending_tier_migration_tasks_;
   std::vector<TierMigrationSent> tier_migrations_sent_;
+  std::vector<TaskSent> adds_sent_;
+  std::vector<TaskSent> removes_sent_;
+  std::vector<LeaderMoveSent> leader_moves_sent_;
 
   friend class TestLoadBalancerEnterprise;
 };

@@ -176,6 +176,7 @@ class TestLoadBalancerPreferredLeader : public LoadBalancerMockedBase {
         << "Leaders should be evenly distributed among preferred TSs";
   }
 
+  // Adds a read replica, which is an observer, on a read replica tserver.
   void AddFollowerReplica(TabletInfo* tablet, std::shared_ptr<yb::master::TSDescriptor> ts_desc) {
     std::shared_ptr<TabletReplicaMap> replicas =
         std::const_pointer_cast<TabletReplicaMap>(tablet->GetReplicaLocations());
@@ -183,7 +184,7 @@ class TestLoadBalancerPreferredLeader : public LoadBalancerMockedBase {
     TabletReplica replica;
     NewReplica(
         ts_desc, tablet::RaftGroupStatePB::RUNNING, PeerRole::FOLLOWER,
-        consensus::PeerMemberType::VOTER, &replica);
+        consensus::PeerMemberType::OBSERVER, &replica);
     InsertOrDie(replicas.get(), ts_desc->permanent_uuid(), replica);
     tablet->SetReplicaLocations(replicas);
   }

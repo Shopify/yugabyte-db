@@ -101,11 +101,55 @@ std::string CBTabletMetadata::ToString() const {
   return YB_STRUCT_TO_STRING(
       running, starting, is_under_replicated, under_replicated_placements,
       is_over_replicated, is_split_parent, over_replicated_tablet_servers, over_max_placements,
-      wrong_placement_tablet_servers, removal_pending_tablet_servers, blacklisted_tablet_servers,
+      wrong_placement_tablet_servers, uncounted_replica_tablet_servers,
+      removal_pending_tablet_servers, blacklisted_tablet_servers,
       leader_blacklisted_tablet_servers, leader_uuid, leader_stepdown_failures, size);
 }
 
 PerRunState::PerRunState(const TabletInfoMap& tablet_map) : tablet_map_(tablet_map) {}
+
+void PerRunState::RecordAdd(const TabletId& tablet_id, const TabletServerId& ts_uuid) {
+  auto [it, inserted] = config_changes_.try_emplace(tablet_id);
+  if (inserted) {
+    it->second.pass = pass_;
+  }
+  it->second.adds.insert(ts_uuid);
+}
+
+void PerRunState::RecordRemove(const TabletId& tablet_id, const TabletServerId& ts_uuid) {
+  auto [it, inserted] = config_changes_.try_emplace(tablet_id);
+  if (inserted) {
+    it->second.pass = pass_;
+  }
+  it->second.removes.insert(ts_uuid);
+}
+
+const PerRunState::TabletConfigChanges* PerRunState::ConfigChangesFromEarlierPass(
+    const TabletId& tablet_id) const {
+  auto it = config_changes_.find(tablet_id);
+  if (it == config_changes_.end() || it->second.pass == pass_) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+void PerRunState::InitBudgetsOnce(
+    const Options& options, int pending_adds, int pending_removals, int pending_leader_moves) {
+  if (budgets_initialized_) {
+    return;
+  }
+  budgets_initialized_ = true;
+  const auto remaining = [](int limit, int pending) {
+    if (pending > limit) {
+      LOG(WARNING) << "Pending tasks > max allowed tasks: " << pending << " > " << limit;
+      return 0;
+    }
+    return limit - pending;
+  };
+  remaining_adds_ = remaining(options.kMaxConcurrentAdds, pending_adds);
+  remaining_removals_ = remaining(options.kMaxConcurrentRemovals, pending_removals);
+  remaining_leader_moves_ = remaining(options.kMaxConcurrentLeaderMoves, pending_leader_moves);
+}
 
 int GlobalLoadState::GetGlobalLoad(const TabletServerId& ts_uuid) const {
   const auto& ts_meta = per_ts_global_meta_.at(ts_uuid);
@@ -244,9 +288,38 @@ size_t PerTableLoadState::GetLeaderLoad(const TabletServerId& ts_uuid) const {
   return per_ts_meta_.at(ts_uuid).leaders.size();
 }
 
+bool PerTableLoadState::IsMemberTypeInRun(consensus::PeerMemberType member_type) const {
+  switch (member_type) {
+    case consensus::PeerMemberType::VOTER: FALLTHROUGH_INTENDED;
+    case consensus::PeerMemberType::PRE_VOTER:
+      return options_->type == ReplicaType::kLive;
+    case consensus::PeerMemberType::OBSERVER: FALLTHROUGH_INTENDED;
+    case consensus::PeerMemberType::PRE_OBSERVER:
+      return options_->type != ReplicaType::kLive;
+    case consensus::PeerMemberType::UNKNOWN_MEMBER_TYPE:
+      return options_->type != ReplicaType::kNonVoting;
+  }
+  FATAL_INVALID_ENUM_VALUE(consensus::PeerMemberType, member_type);
+}
+
 bool PerTableLoadState::ShouldSkipReplica(const TabletReplica& replica) {
   auto desc = replica.ts_desc.lock();
-  return !desc || !IsTsInRunPlacement(desc);
+  return !desc || !IsTsInRunPlacement(desc) || !IsMemberTypeInRun(replica.member_type);
+}
+
+bool PerTableLoadState::IsPendingAddForRun(
+    const TabletServerId& ts_uuid, consensus::PeerMemberType member_type) {
+  auto it = per_ts_meta_.find(ts_uuid);
+  if (it == per_ts_meta_.end() || !it->second.descriptor) {
+    // Not a tserver this run knows: applying the add reports it.
+    return true;
+  }
+  return IsTsInRunPlacement(it->second.descriptor) && IsMemberTypeInRun(member_type);
+}
+
+bool PerTableLoadState::IsConfigChangeBlocked(const TabletId& tablet_id) const {
+  return tablets_with_other_pass_tasks_.contains(tablet_id) ||
+         (per_run_state_ && per_run_state_->ConfigChangesFromEarlierPass(tablet_id));
 }
 
 size_t PerTableLoadState::GetReplicaCount(std::shared_ptr<const TabletReplicaMap> replica_map) {
@@ -283,6 +356,21 @@ Status PerTableLoadState::UpdateTablet(TabletInfo *tablet) {
     tablet_meta.size = std::max(tablet_meta.size, replica.drive_info.total_size);
 
     if (ShouldSkipReplica(replica)) {
+      // A replica on another pass's tservers can never be in this pass's way. A gone descriptor
+      // may have been replaced by one with the same uuid, so it counts as in the way.
+      auto desc = replica.ts_desc.lock();
+      if (!desc || IsTsInRunPlacement(desc)) {
+        tablet_meta.uncounted_replica_tablet_servers.insert(ts_uuid);
+      }
+      // An observer on a live tserver is the non-voting pass's to balance. Detected here, while
+      // the live pass walks the replicas anyway, so no extra scan is needed to decide whether the
+      // non-voting pass runs.
+      if (options_->type == ReplicaType::kLive && per_run_state_ && desc &&
+          IsTsInLivePlacement(desc) &&
+          (replica.member_type == consensus::PeerMemberType::OBSERVER ||
+           replica.member_type == consensus::PeerMemberType::PRE_OBSERVER)) {
+        per_run_state_->non_voting_pass_needed_ = true;
+      }
       continue;
     }
 
@@ -547,10 +635,11 @@ void PerTableLoadState::UpdateTabletServer(std::shared_ptr<TSDescriptor> ts_desc
 
   bool ts_in_live_placement = IsTsInLivePlacement(ts_desc);
   switch (options_->type) {
-    case ReplicaType::kLive: {
+    case ReplicaType::kLive: FALLTHROUGH_INTENDED;
+    case ReplicaType::kNonVoting: {
       if (!ts_in_live_placement) {
-        VLOG(3) << "TS " << ts_uuid << " is in read-only placement but this is a live "
-                << "run.";
+        VLOG(3) << "TS " << ts_uuid << " is in read-only placement but this is a "
+                << options_->type << " run.";
         return;
       }
       break;
@@ -574,15 +663,15 @@ void PerTableLoadState::UpdateTabletServer(std::shared_ptr<TSDescriptor> ts_desc
     }
   }
   sorted_load_.push_back(ts_uuid);
-  if (options_->type == ReplicaType::kReadOnly) {
+  // Only voters lead, so only the live pass balances leaders.
+  if (options_->type != ReplicaType::kLive) {
     return;
   }
 
-  // Add this tablet server for leader load-balancing only if it is part of the live cluster, is
-  // not blacklisted and it has heartbeated recently enough to be considered responsive for leader
-  // balancing. Also, don't add it if isn't live or hasn't reported all its tablets.
-  if (options_->type == ReplicaType::kLive &&
-      !is_blacklisted &&
+  // Add this tablet server for leader load-balancing only if it is not blacklisted and it has
+  // heartbeated recently enough to be considered responsive for leader balancing. Also, don't add
+  // it if isn't live or hasn't reported all its tablets.
+  if (!is_blacklisted &&
       ts_desc->TimeSinceHeartbeat().ToMilliseconds() <
           FLAGS_leader_balance_unresponsive_timeout_ms) {
     size_t priority = 0;
@@ -626,6 +715,13 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
     return false;
   }
 
+  // Another pass changed or is changing this tablet's config. That covers an add or remove of its
+  // replica on to_ts that an earlier pass of this run issued.
+  if (IsConfigChangeBlocked(tablet_id)) {
+    VLOG(4) << "Tablet " << tablet_id << " has a config change from another pass, skipping ADD";
+    return false;
+  }
+
   // We do not add load to blacklisted servers.
   if (global_state_->blacklisted_servers_.count(to_ts)) {
     VLOG(4) << "TS " << to_ts << " is blacklisted, so cannot add tablet " << tablet_id;
@@ -636,6 +732,15 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
   if (ts_meta.running_tablets.count(tablet_id) || ts_meta.starting_tablets.count(tablet_id)) {
     VLOG(4) << "TS " << to_ts << " already has one replica either starting or running of tablet "
             << tablet_id;
+    return false;
+  }
+
+  // A tserver holds one replica of a tablet, whatever its member type. The pass's running and
+  // starting replicas are checked above; these are the rest of the tablet's replicas on the
+  // pass's tservers.
+  if (per_tablet_meta_.at(tablet_id).uncounted_replica_tablet_servers.contains(to_ts)) {
+    VLOG(4) << "TS " << to_ts << " holds a replica of tablet " << tablet_id
+            << " that this pass does not balance";
     return false;
   }
 

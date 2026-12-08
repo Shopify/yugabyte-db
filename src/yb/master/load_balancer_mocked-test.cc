@@ -24,6 +24,7 @@
 #include "yb/tablet/tablet_types.pb.h"
 #include "yb/tserver/tserver_types.pb.h"
 
+DECLARE_bool(TEST_load_balancer_always_run_non_voting_pass);
 DECLARE_bool(enable_tiered_storage);
 
 namespace yb {
@@ -2242,6 +2243,347 @@ TEST_F(LoadBalancerTierMigrationTest, NoNewReplicaOnTserverWithoutTheTier) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = false;
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
+}
+
+// Observers on live tservers: the live pass balances voters only, and the non-voting pass removes
+// the observers, since no table has a non-voting placement.
+class LoadBalancerNonVotingMockedTest : public LoadBalancerMockedTest {
+ protected:
+  // num_tservers live tservers in one zone. Every tablet has a voter on each, led from the first.
+  void PrepareLiveTservers(int num_tservers) {
+    TSDescriptorVector ts_descs;
+    for (int i = 0; i < num_tservers; ++i) {
+      ts_descs.push_back(SetupTS(std::string(4, '0' + i), "a"));
+    }
+    PrepareTestState(ts_descs);
+    for (const auto& tablet : tablets_) {
+      MoveTabletLeader(tablet.get(), ts_descs_[0]);
+    }
+  }
+
+  const TabletServerId& Ts(size_t idx) const { return ts_descs_[idx]->permanent_uuid(); }
+
+  void MakeObserver(const TabletInfoPtr& tablet, size_t ts_idx) {
+    SetReplicaMemberType(tablet.get(), Ts(ts_idx), consensus::PeerMemberType::OBSERVER);
+  }
+
+  // Keeps the tablet's replicas on the given tservers only.
+  void KeepReplicasOn(const TabletInfoPtr& tablet, const std::set<size_t>& ts_idxs) {
+    std::set<TabletServerId> keep;
+    for (auto idx : ts_idxs) {
+      keep.insert(Ts(idx));
+    }
+    KeepOnlyReplicasOn(tablet.get(), keep);
+  }
+
+  // The cluster config: RF 3 on the live tservers, no read replica cluster.
+  static ReplicationInfoPB ClusterReplicationInfo() {
+    ReplicationInfoPB replication_info;
+    replication_info.mutable_live_replicas()->set_num_replicas(3);
+    return replication_info;
+  }
+
+  // Removes sent by the given pass, including removes of a leader, which step it down first.
+  size_t NumRemovesSent(ReplicaType pass) const {
+    size_t result = std::ranges::count_if(
+        cb_.removes_sent_, [pass](const auto& task) { return task.pass == pass; });
+    result += std::ranges::count_if(cb_.leader_moves_sent_, [pass](const auto& move) {
+      return move.pass == pass && move.also_remove_replica;
+    });
+    return result;
+  }
+
+  bool RemoveSent(const TabletId& tablet_id, const TabletServerId& ts_uuid, ReplicaType pass) {
+    return std::ranges::any_of(cb_.removes_sent_, [&](const auto& task) {
+      return task.tablet_id == tablet_id && task.ts_uuid == ts_uuid && task.pass == pass;
+    });
+  }
+
+  std::vector<ClusterLoadBalancerMocked::TaskSent> AddsSentFor(const TabletId& tablet_id) {
+    std::vector<ClusterLoadBalancerMocked::TaskSent> result;
+    std::ranges::copy_if(cb_.adds_sent_, std::back_inserter(result),
+                         [&](const auto& task) { return task.tablet_id == tablet_id; });
+    return result;
+  }
+
+  bool AnyTaskSentFor(const TabletId& tablet_id) {
+    return std::ranges::any_of(
+               cb_.adds_sent_, [&](const auto& task) { return task.tablet_id == tablet_id; }) ||
+           std::ranges::any_of(
+               cb_.removes_sent_, [&](const auto& task) { return task.tablet_id == tablet_id; }) ||
+           std::ranges::any_of(cb_.leader_moves_sent_, [&](const auto& move) {
+             return move.tablet_id == tablet_id && move.also_remove_replica;
+           });
+  }
+};
+
+// With 3 voters and an observer on a live tserver, the live pass sees exactly the replication
+// factor: nothing is over-replicated and no voter is removed.
+TEST_F(LoadBalancerNonVotingMockedTest, LivePassIgnoresObserverOnLiveTserver) {
+  PrepareLiveTservers(4);
+  for (const auto& tablet : tablets_) {
+    ASSERT_NO_FATALS(MakeObserver(tablet, 3));
+  }
+  StartRun();
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+  ASSERT_EQ(GetTotalOverreplication(), 0);
+  ASSERT_EQ(GetTotalUnderReplication(), 0);
+  ASSERT_EQ(GetLoad(Ts(3)), 0);
+  ASSERT_EQ(GetTotalRunningTablets(), 3 * NumTablets());
+  TabletId tablet_id;
+  TabletServerId from_ts;
+  ASSERT_FALSE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_TRUE(NonVotingPassNeeded());
+
+  // The non-voting pass sees the observers, all of them surplus.
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kNonVoting));
+  ASSERT_EQ(GetTotalOverreplication(), NumTablets());
+  ASSERT_EQ(GetTotalRunningTablets(), NumTablets());
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_EQ(from_ts, Ts(3));
+}
+
+// The damage of a read replica placement resolved to the live tservers: 2 voters and an observer
+// on the third live tserver. The live pass cannot add a voter there while the observer is there,
+// the non-voting pass removes the observer, and a later run adds the voter back.
+TEST_F(LoadBalancerNonVotingMockedTest, RepairTwoVotersAndObserver) {
+  PrepareLiveTservers(3);
+  const auto& tablet = tablets_[0];
+  ASSERT_NO_FATALS(MakeObserver(tablet, 2));
+
+  StartRun();
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+  ASSERT_EQ(GetTotalUnderReplication(), 1);
+  ASSERT_FALSE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet->tablet_id(), Ts(2))));
+
+  const auto passes_before = NonVotingPassCount();
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_EQ(NonVotingPassCount(), passes_before + 1);
+  ASSERT_TRUE(AddsSentFor(tablet->tablet_id()).empty());
+  ASSERT_TRUE(RemoveSent(tablet->tablet_id(), Ts(2), ReplicaType::kNonVoting));
+  ASSERT_EQ(NumRemovesSent(ReplicaType::kLive), 0);
+
+  // Once the remove is done, a voter is added on the freed tserver, and nothing else runs the
+  // non-voting pass.
+  ASSERT_NO_FATALS(RemoveReplica(tablet.get(), ts_descs_[2]));
+  ClearTasksSent();
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_EQ(NonVotingPassCount(), passes_before + 1);
+  auto adds = AddsSentFor(tablet->tablet_id());
+  ASSERT_EQ(adds.size(), 1);
+  ASSERT_EQ(adds[0].ts_uuid, Ts(2));
+  ASSERT_EQ(adds[0].pass, ReplicaType::kLive);
+  ASSERT_EQ(adds[0].member_type, consensus::PeerMemberType::PRE_VOTER);
+}
+
+// A tserver holds one replica of a tablet whatever its member type, and a pass does not add where
+// an earlier pass of the same run already added.
+TEST_F(LoadBalancerNonVotingMockedTest, CanAddChecksFullReplicaMapAndEarlierPasses) {
+  PrepareLiveTservers(4);
+  const auto& with_observer = tablets_[0];
+  ASSERT_NO_FATALS(KeepReplicasOn(with_observer, {0, 1, 2}));
+  ASSERT_NO_FATALS(MakeObserver(with_observer, 2));
+  ASSERT_NO_FATALS(KeepReplicasOn(tablets_[1], {0, 1, 2}));
+  ASSERT_NO_FATALS(KeepReplicasOn(tablets_[2], {0, 1, 2}));
+
+  StartRun();
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+  ASSERT_FALSE(ASSERT_RESULT(CanAddTabletToTabletServer(with_observer->tablet_id(), Ts(2))));
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(with_observer->tablet_id(), Ts(3))));
+
+  // This pass adds tablets_[1] on ts3.
+  ASSERT_OK(AddReplicaInState(tablets_[1]->tablet_id(), Ts(3)));
+
+  // A later pass of the run, which does not see the add in the replica map yet, does not add
+  // tablets_[1] there again, but still adds tablets_[2]. Both are at the replication factor, so
+  // the adds are moves from ts0.
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+  ASSERT_FALSE(ASSERT_RESULT(CanAddTabletToTabletServer(tablets_[1]->tablet_id(), Ts(3), Ts(0))));
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablets_[2]->tablet_id(), Ts(3), Ts(0))));
+
+  // A new run does not carry it over.
+  StartRun();
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablets_[1]->tablet_id(), Ts(3), Ts(0))));
+}
+
+// A tablet the live pass changed is left alone by the non-voting pass for the rest of the run,
+// and while the live pass's add is pending: Raft takes one config change at a time. The pending
+// PRE_VOTER add is the live pass's load, not the non-voting pass's.
+TEST_F(LoadBalancerNonVotingMockedTest, OneConfigChangePerTabletPerRun) {
+  PrepareLiveTservers(4);
+  const auto& tablet = tablets_[0];
+  ASSERT_NO_FATALS(KeepReplicasOn(tablet, {0, 1, 2}));
+  ASSERT_NO_FATALS(MakeObserver(tablet, 2));
+  for (size_t i = 1; i < tablets_.size(); ++i) {
+    ASSERT_NO_FATALS(KeepReplicasOn(tablets_[i], {0, 1, 2}));
+  }
+
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  auto adds = AddsSentFor(tablet->tablet_id());
+  ASSERT_EQ(adds.size(), 1);
+  ASSERT_EQ(adds[0].ts_uuid, Ts(3));
+  ASSERT_EQ(adds[0].pass, ReplicaType::kLive);
+  ASSERT_TRUE(NonVotingPassNeeded());
+  ASSERT_FALSE(RemoveSent(tablet->tablet_id(), Ts(2), ReplicaType::kNonVoting));
+
+  // Next run, with the add still pending and not in the replica map yet.
+  ClearTasksSent();
+  pending_add_replica_tasks_[tablet->tablet_id()] = Ts(3);
+  pending_add_replica_member_types_[tablet->tablet_id()] = consensus::PeerMemberType::PRE_VOTER;
+  StartRun();
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+  ASSERT_EQ(GetTotalStartingTablets(), 1);
+  ASSERT_OK(AnalyzeTabletsInPass(ReplicaType::kNonVoting));
+  ASSERT_EQ(GetTotalStartingTablets(), 0);
+  TabletId tablet_id;
+  TabletServerId from_ts;
+  ASSERT_FALSE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_FALSE(AnyTaskSentFor(tablet->tablet_id()));
+
+  // Once the voter is in, the non-voting pass removes the observer.
+  pending_add_replica_tasks_.clear();
+  pending_add_replica_member_types_.clear();
+  AddRunningReplica(tablet.get(), ts_descs_[3]);
+  ClearTasksSent();
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_TRUE(RemoveSent(tablet->tablet_id(), Ts(2), ReplicaType::kNonVoting));
+  ASSERT_TRUE(AddsSentFor(tablet->tablet_id()).empty());
+}
+
+// Only voters lead: no leader move or step-down nominates the tserver of an observer, including
+// moves off a leader blacklisted tserver.
+TEST_F(LoadBalancerNonVotingMockedTest, LeaderMovesNeverTargetObserver) {
+  PrepareLiveTservers(4);
+  for (const auto& tablet : tablets_) {
+    ASSERT_NO_FATALS(MakeObserver(tablet, 3));
+  }
+
+  const auto check_leader_moves = [this]() -> Status {
+    StartRun();
+    RETURN_NOT_OK(AnalyzeTabletsInPass(ReplicaType::kLive));
+    int num_moves = 0;
+    while (true) {
+      TabletId tablet_id;
+      TabletServerId from_ts, to_ts;
+      if (!VERIFY_RESULT(HandleLeaderMoves(&tablet_id, &from_ts, &to_ts))) {
+        break;
+      }
+      SCHECK_NE(to_ts, Ts(3), IllegalState, Format("Leader of $0 moved to observer", tablet_id));
+      ++num_moves;
+    }
+    SCHECK_GT(num_moves, 0, IllegalState, "No leader move");
+    for (const auto& tablet : tablets_) {
+      SCHECK_NE(
+          SelectBestLeaderAfterStepdown(tablet->tablet_id(), Ts(0)), Ts(3), IllegalState,
+          Format("Observer nominated as leader of $0", tablet->tablet_id()));
+    }
+    return Status::OK();
+  };
+
+  // Every leader is on ts0, the other two voters have none.
+  ASSERT_OK(check_leader_moves());
+
+  // The leader blacklist moves every leader off ts0.
+  AddLeaderBlacklist(Ts(0));
+  ASSERT_OK(check_leader_moves());
+
+  // Neither in a full run, which also leaves leaders alone outside the live pass.
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_FALSE(cb_.leader_moves_sent_.empty());
+  for (const auto& move : cb_.leader_moves_sent_) {
+    ASSERT_NE(move.to_ts, Ts(3));
+    ASSERT_EQ(move.pass, ReplicaType::kLive);
+  }
+}
+
+// The non-voting pass runs only when the live pass found an observer on a live tserver. Read
+// replicas on their own tservers do not count.
+TEST_F(LoadBalancerNonVotingMockedTest, NonVotingPassRunsOnlyWhenNeeded) {
+  PrepareLiveTservers(3);
+  ts_descs_.push_back(SetupTS("3333", "a", "rr"));
+  for (const auto& tablet : tablets_) {
+    AddRunningReplica(tablet.get(), ts_descs_[3], /* is_live = */ false,
+                      consensus::PeerMemberType::OBSERVER);
+  }
+  auto cluster_replication_info = ClusterReplicationInfo();
+  auto* read_replicas = cluster_replication_info.add_read_replicas();
+  read_replicas->set_placement_uuid("rr");
+  read_replicas->set_num_replicas(1);
+  replication_info_.add_read_replicas()->CopyFrom(*read_replicas);
+
+  const auto passes_before = NonVotingPassCount();
+  RunClusterBalancerPasses(cluster_replication_info);
+  ASSERT_FALSE(NonVotingPassNeeded());
+  ASSERT_EQ(NonVotingPassCount(), passes_before);
+
+  ASSERT_NO_FATALS(MakeObserver(tablets_[1], 2));
+  ClearTasksSent();
+  RunClusterBalancerPasses(cluster_replication_info);
+  ASSERT_TRUE(NonVotingPassNeeded());
+  ASSERT_EQ(NonVotingPassCount(), passes_before + 1);
+  ASSERT_TRUE(RemoveSent(tablets_[1]->tablet_id(), Ts(2), ReplicaType::kNonVoting));
+  // The read replicas stay.
+  ASSERT_EQ(NumRemovesSent(ReplicaType::kReadOnly), 0);
+}
+
+// The remove limit holds across the passes of a run: the live pass's removes and the non-voting
+// pass's together never exceed load_balancer_max_concurrent_removals.
+TEST_F(LoadBalancerNonVotingMockedTest, RemoveLimitSharedAcrossPasses) {
+  constexpr int kMaxRemovals = 3;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_max_concurrent_removals) = kMaxRemovals;
+  PrepareLiveTservers(4);
+  // Tablets 0 and 1 have a fourth voter for the live pass to remove, tablets 2 and 3 an observer
+  // for the non-voting pass to remove.
+  ASSERT_NO_FATALS(MakeObserver(tablets_[2], 3));
+  ASSERT_NO_FATALS(MakeObserver(tablets_[3], 3));
+
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_EQ(NumRemovesSent(ReplicaType::kLive), 2);
+  ASSERT_EQ(NumRemovesSent(ReplicaType::kNonVoting), kMaxRemovals - 2);
+
+  // So are the removes pending from an earlier run.
+  ClearTasksSent();
+  pending_remove_replica_tasks_[tablets_[0]->tablet_id()] = Ts(3);
+  RunClusterBalancerPasses(ClusterReplicationInfo());
+  ASSERT_EQ(
+      NumRemovesSent(ReplicaType::kLive) + NumRemovesSent(ReplicaType::kNonVoting),
+      kMaxRemovals - 1);
+}
+
+// The cost of the non-voting pass: a run over many tables with the pass skipped, as on a cluster
+// without observers on live tservers, and with it forced.
+TEST_F(LoadBalancerNonVotingMockedTest, NonVotingPassCost) {
+  constexpr int kNumTables = 500;
+  constexpr int kNumRuns = 5;
+  PrepareLiveTservers(3);
+  for (int i = 0; i < kNumTables; ++i) {
+    ASSERT_OK(CreateExtraTable(Format("table_$0", i), NumTablets(), ts_descs_[i % 3]));
+  }
+  const auto time_runs = [this]() {
+    const auto start = MonoTime::Now();
+    for (int i = 0; i < kNumRuns; ++i) {
+      ClearTasksSent();
+      RunClusterBalancerPasses(ClusterReplicationInfo());
+    }
+    return (MonoTime::Now() - start).ToMicroseconds() / kNumRuns;
+  };
+  // Warm up.
+  time_runs();
+
+  const auto passes_before = NonVotingPassCount();
+  const auto without_pass = time_runs();
+  ASSERT_EQ(NonVotingPassCount(), passes_before);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_always_run_non_voting_pass) = true;
+  const auto with_pass = time_runs();
+  ASSERT_EQ(NonVotingPassCount(), passes_before + kNumRuns);
+
+  LOG(INFO) << Format(
+      "Run over $0 tables of $1 tablets on 3 tservers: $2 us without the non-voting pass, $3 us "
+      "with it",
+      kNumTables + 1, NumTablets(), without_pass, with_pass);
 }
 
 } // namespace master

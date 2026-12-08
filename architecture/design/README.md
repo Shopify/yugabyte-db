@@ -19,6 +19,7 @@ Below you can find a table of high level and non-trivial features, relevant desi
 |DocDB encoding|TBD|
 |[Encryption at rest](docdb-encryption-at-rest.md)|Rahul|
 |Master DDL operation handling|TBD|
+|[Non-voting replicas](docdb-non-voting-replicas.md)|TBD|
 |[Online index backfill](online-index-backfill.md)|Amitanand|
 |Raft consensus|TBD|
 |Raft read replica support|Rahul|

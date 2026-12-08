@@ -82,6 +82,8 @@ std::string ReplicaPlacementOptionName(ReplicaType replica_type) {
       return "replica_placement";
     case ReplicaType::kReadOnly:
       return "read_replica_placement";
+    case ReplicaType::kNonVoting:
+      return "non_voting_replica_placement";
   }
   FATAL_INVALID_ENUM_VALUE(ReplicaType, replica_type);
 }

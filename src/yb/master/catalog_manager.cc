@@ -13218,10 +13218,13 @@ Status CatalogManager::ProcessPendingAssignmentsPerTable(
 
 Status CatalogManager::SelectProtegeForTablet(
     const TabletInfoPtr& tablet, consensus::RaftConfigPB* config, CMGlobalLoadState* global_state) {
-  // Find the tserver with the lowest pending protege load.
+  // Find the voter with the lowest pending protege load. Only a voter can win an election.
   const std::string* ts_uuid = nullptr;
   uint32_t min_protege_load = std::numeric_limits<uint32_t>::max();
   for (const RaftPeerPB& peer : config->peers()) {
+    if (peer.member_type() != PeerMemberType::VOTER) {
+      continue;
+    }
     const uint32_t protege_load =
         VERIFY_RESULT(global_state->GetGlobalProtegeLoad(peer.permanent_uuid()));
     if (protege_load < min_protege_load) {
@@ -13231,7 +13234,6 @@ Status CatalogManager::SelectProtegeForTablet(
   }
 
   if (ts_uuid == nullptr) {
-    DCHECK_EQ(config->peers_size(), 0);
     DCHECK_EQ(min_protege_load, std::numeric_limits<uint32_t>::max());
     return STATUS(NotFound, "Unable to locate protege for tablet", tablet->tablet_id());
   }
@@ -13259,17 +13261,6 @@ bool TsInPlacement(const PlacementInfoPB& placement_info, const TSDescriptor& ts
     return ts_desc.placement_uuid() == placement_info.placement_uuid();
   }
   return ts_desc.placement_uuid().empty();
-}
-
-// Read replicas go on the tservers of a read-replica cluster, which has its own placement uuid.
-// Without one (a tablespace may omit it, and it stays empty when the cluster has no read-replica
-// cluster to fill it in from), or with the live one, a read replica placement would resolve to
-// the live tservers, which hold the voters. Such a placement gets no replicas, as for a uuid that
-// names no read-replica cluster yet.
-bool IsPlaceableReadReplicaPlacement(
-    const PlacementInfoPB& placement_info, const std::string& live_placement_uuid) {
-  return !placement_info.placement_uuid().empty() &&
-         placement_info.placement_uuid() != live_placement_uuid;
 }
 
 }  // namespace
@@ -13302,7 +13293,8 @@ Result<std::vector<CatalogManager::PlacementCandidates>> CatalogManager::BuildPl
       replication_info.live_replicas(), ts_descs, PeerMemberType::VOTER)));
   const auto live_placement_uuid = VERIFY_RESULT(placement_uuid());
   for (const auto& read_replicas : replication_info.read_replicas()) {
-    if (!IsPlaceableReadReplicaPlacement(read_replicas, live_placement_uuid)) {
+    if (!CatalogManagerUtil::IsPlaceableReadReplicaPlacement(
+            read_replicas, live_placement_uuid)) {
       continue;
     }
     candidates.push_back(VERIFY_RESULT(BuildPlacementCandidates(
@@ -13551,12 +13543,13 @@ void CatalogManager::StartElectionIfReady(
     const TabletInfoPtr& tablet) {
   auto replicas = tablet->GetReplicaLocations();
   bool initial_election = cstate.current_term() == kMinimumTerm;
-  int num_voters = 0;
+  std::unordered_set<std::string> voters;
   for (const auto& peer : cstate.config().peers()) {
     if (peer.member_type() == PeerMemberType::VOTER) {
-      ++num_voters;
+      voters.insert(peer.permanent_uuid());
     }
   }
+  int num_voters = narrow_cast<int>(voters.size());
   int majority_size = num_voters / 2 + 1;
   int running_voters = 0;
   for (const auto& replica : *replicas) {
@@ -13591,6 +13584,11 @@ void CatalogManager::StartElectionIfReady(
     // Start hinted election only on running replicas if it's not initial election (create table).
     if (!initial_election && (replica.second.member_type != PeerMemberType::VOTER ||
         replica.second.state != RaftGroupStatePB::RUNNING)) {
+      continue;
+    }
+    // Only a voter can win an election. For the initial election the committed config decides,
+    // since a replica that has not opened its Raft group yet reports no member type.
+    if (initial_election && !voters.contains(replica.first)) {
       continue;
     }
     for (const auto& ts_desc : ts_descs) {
@@ -14473,14 +14471,13 @@ Status CatalogManager::GetExpectedNumberOfReplicasForTablet(
 
 Status CatalogManager::GetExpectedNumberOfReplicasForTable(
     const scoped_refptr<TableInfo>& table, int* num_live_replicas, int* num_read_replicas) {
-  auto replication_info = GetTableReplicationInfoWithDefault(table);
-  *num_live_replicas = GetNumReplicasOrGlobalReplicationFactor(replication_info.live_replicas());
-  const auto live_placement_uuid = VERIFY_RESULT(placement_uuid());
-  for (const auto& read_replica_placement_info : replication_info.read_replicas()) {
-    if (IsPlaceableReadReplicaPlacement(read_replica_placement_info, live_placement_uuid)) {
-      *num_read_replicas += read_replica_placement_info.num_replicas();
-    }
-  }
+  const auto replication_info = GetTableReplicationInfoWithDefault(table);
+  auto cluster_config = ClusterConfig();
+  SCHECK(cluster_config, IllegalState, "Missing cluster config for master!");
+  // The live uuid and the read replica clusters come from the same snapshot of the config.
+  auto l = cluster_config->LockForRead();
+  CatalogManagerUtil::GetExpectedNumberOfReplicas(
+      replication_info, l->pb.replication_info(), num_live_replicas, num_read_replicas);
   return Status::OK();
 }
 

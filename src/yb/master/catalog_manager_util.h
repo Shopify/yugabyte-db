@@ -83,11 +83,31 @@ class CatalogManagerUtil {
 
   // The read replica placement whose uuid is placement_uuid, else the first one: the cluster's
   // read replica placements can change (yb-admin add/delete_read_replica_placement_info) between
-  // a tablespace refresh and now, and the next refresh rebinds. Null when the table has none.
-  // Shared by the balancer's read replica runs and the tier a new observer is created on, which
-  // have to pick the same placement.
+  // a tablespace refresh and now, and the next refresh rebinds. Placements that are not
+  // placeable (IsPlaceableReadReplicaPlacement) are never returned. Null when the table has no
+  // other. Shared by the balancer's read replica runs and the tier a new observer is created on,
+  // which have to pick the same placement.
   static const PlacementInfoPB* FindReadReplicaPlacement(
-      const ReplicationInfoPB& replication_info, const std::string& placement_uuid);
+      const ReplicationInfoPB& replication_info, const std::string& placement_uuid,
+      const std::string& live_placement_uuid);
+
+  // Read replicas go on the tservers of a read-replica cluster, which has its own placement uuid.
+  // Without one (a tablespace may omit it, and it stays empty when the cluster has no read-replica
+  // cluster to fill it in from), or with the live one, a read replica placement would resolve to
+  // the live tservers, which hold the voters. Such a placement gets no replicas, as for a uuid
+  // that names no read-replica cluster yet. Every path that resolves or counts read replica
+  // placements applies this rule.
+  static bool IsPlaceableReadReplicaPlacement(
+      const PlacementInfoPB& placement_info, const std::string& live_placement_uuid);
+
+  // The number of live and read replicas a table with table_replication_info is expected to have
+  // in a cluster with cluster_replication_info. num_live_replicas is set, and num_read_replicas
+  // is added to. A read replica placement counts only if it is placeable and its uuid names a
+  // read replica cluster: any other places nothing.
+  static void GetExpectedNumberOfReplicas(
+      const ReplicationInfoPB& table_replication_info,
+      const ReplicationInfoPB& cluster_replication_info, int* num_live_replicas,
+      int* num_read_replicas);
 
   // Returns error if tablet partition is not covered by running inner tablets partitions.
   static Status CheckIfCanDeleteSingleTablet(const TabletInfoPtr& tablet);

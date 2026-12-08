@@ -89,8 +89,8 @@ class ClusterLoadBalancer {
   void RunClusterBalancerWithOptions(
       Options* options, const std::vector<TableInfoPtr>& tables, const TabletInfoMap& tablet_map);
 
-  // Runs the cluster balancer once for the live and all read only clusters, in order
-  // of the cluster config.
+  // Runs the cluster balancer once: the live pass, the non-voting pass if needed, then one pass for
+  // each read replica cluster, in order of the cluster config.
   void RunClusterBalancer(
       const LeaderEpoch& epoch, const std::vector<TableInfoPtr>& tables,
       const TabletInfoMap& tablet_map);
@@ -100,6 +100,9 @@ class ClusterLoadBalancer {
 
   // Tiered storage, tests only: age every awaiting-report entry past the task deadline.
   void TEST_ExpireTierMigrationsAwaitingReport();
+
+  // Number of non-voting passes run so far.
+  uint64_t TEST_non_voting_pass_count() const { return non_voting_pass_count_; }
 
   bool IsLoadBalancerEnabled() const;
 
@@ -160,6 +163,7 @@ class ClusterLoadBalancer {
   // Wrapper around CatalogManager::GetPendingTasks so it can be mocked by TestLoadBalancer.
   virtual void GetPendingTasks(const TableInfoPtr& table,
                                TabletToTabletServerMap* add_replica_tasks,
+                               TabletToMemberTypeMap* add_replica_member_types,
                                TabletToTabletServerMap* remove_replica_tasks,
                                TabletToTabletServerMap* stepdown_leader_tasks,
                                TabletToTabletServersMap* tier_migration_tasks);
@@ -179,7 +183,8 @@ class ClusterLoadBalancer {
       const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& target_tier,
       const std::string& reason);
 
-  // If type_ is live, return PRE_VOTER, otherwise, return PRE_OBSERVER.
+  // The member type of the replicas this pass adds: PRE_VOTER for the live pass, PRE_OBSERVER for
+  // the others.
   consensus::PeerMemberType GetDefaultMemberType();
 
   //
@@ -188,6 +193,13 @@ class ClusterLoadBalancer {
 
   // Resets the global_state_ object, and the map of per-table states.
   virtual void ResetGlobalState(bool initialize_ts_descs = true);
+
+  // The passes of one run, in order, given the cluster's replication info: the live pass, the
+  // non-voting pass when the live pass found an observer on a live tserver, then one pass for
+  // each read replica cluster.
+  void RunClusterBalancerPasses(
+      const ReplicationInfoPB& cluster_replication_info, const std::vector<TableInfoPtr>& tables,
+      const TabletInfoMap& tablet_map);
 
 
   // Resets the pointer state_ to point to the correct table's state.
@@ -332,8 +344,9 @@ class ClusterLoadBalancer {
   Status PopulateReplicationInfo(
       const scoped_refptr<TableInfo>& table, const ReplicationInfoPB& replication_info);
 
-  // Returns the read only placement info from placement_uuid_.
-  const PlacementInfoPB& GetReadOnlyPlacementFromUuid(
+  // The table's read replica placement this read replica pass balances against
+  // (CatalogManagerUtil::FindReadReplicaPlacement), or null if it has none.
+  const PlacementInfoPB* GetReadOnlyPlacementFromUuid(
       const ReplicationInfoPB& replication_info) const;
 
   virtual const PlacementInfoPB& GetLiveClusterPlacementInfo() const;
@@ -483,6 +496,8 @@ class ClusterLoadBalancer {
   // Counts full runs (live placement plus read replicas), for
   // TierMigrationAwaitingReport::seen_in_run.
   uint64_t tier_migration_run_ = 0;
+
+  uint64_t non_voting_pass_count_ = 0;
 
   DISALLOW_COPY_AND_ASSIGN(ClusterLoadBalancer);
 };

@@ -2229,6 +2229,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   FRIEND_TEST(TestCatalogManager, PlaceReplicasOverlappingBlocksFail);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasOverlappingPlacementsFail);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasSkipsTserversOfEarlierPlacements);
+  FRIEND_TEST(TestCatalogManager, SelectProtegeForTabletPicksOnlyVoters);
   FRIEND_TEST(MasterTestXRepl, TestXReplBgTasksRunDuringSharedLockHold);
 
   // Called by SysCatalog::SysCatalogStateChanged when this node
@@ -2434,8 +2435,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const CMPerTableLoadState& per_table_state);
 
   // Select and assign a tablet server as the protege 'config'. This protege is selected from the
-  // set of tservers in 'global_state' that have the lowest current protege load.
-  Status SelectProtegeForTablet(
+  // voters in 'config' that have the lowest current protege load in 'global_state'. NotFound if
+  // 'config' has no voter.
+  static Status SelectProtegeForTablet(
       const TabletInfoPtr& tablet, consensus::RaftConfigPB* config,
       CMGlobalLoadState* global_state);
 

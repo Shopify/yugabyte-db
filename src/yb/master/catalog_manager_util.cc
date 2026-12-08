@@ -229,18 +229,54 @@ Result<std::string> CatalogManagerUtil::GetPlacementUuidFromRaftPeer(
 }
 
 const PlacementInfoPB* CatalogManagerUtil::FindReadReplicaPlacement(
-    const ReplicationInfoPB& replication_info, const std::string& placement_uuid) {
-  if (replication_info.read_replicas().empty()) {
-    return nullptr;
-  }
+    const ReplicationInfoPB& replication_info, const std::string& placement_uuid,
+    const std::string& live_placement_uuid) {
+  const PlacementInfoPB* first_placeable = nullptr;
   for (const auto& placement : replication_info.read_replicas()) {
+    if (!IsPlaceableReadReplicaPlacement(placement, live_placement_uuid)) {
+      continue;
+    }
     if (placement.placement_uuid() == placement_uuid) {
       return &placement;
     }
+    if (!first_placeable) {
+      first_placeable = &placement;
+    }
   }
-  LOG(WARNING) << "Could not find read only cluster with placement uuid: " << placement_uuid
-               << "; using the first read replica placement until the next tablespace refresh";
-  return &replication_info.read_replicas(0);
+  if (first_placeable) {
+    LOG(WARNING) << "Could not find read only cluster with placement uuid: " << placement_uuid
+                 << "; using read replica placement " << first_placeable->placement_uuid()
+                 << " until the next tablespace refresh";
+  }
+  return first_placeable;
+}
+
+bool CatalogManagerUtil::IsPlaceableReadReplicaPlacement(
+    const PlacementInfoPB& placement_info, const std::string& live_placement_uuid) {
+  return !placement_info.placement_uuid().empty() &&
+         placement_info.placement_uuid() != live_placement_uuid;
+}
+
+void CatalogManagerUtil::GetExpectedNumberOfReplicas(
+    const ReplicationInfoPB& table_replication_info,
+    const ReplicationInfoPB& cluster_replication_info, int* num_live_replicas,
+    int* num_read_replicas) {
+  *num_live_replicas =
+      GetNumReplicasOrGlobalReplicationFactor(table_replication_info.live_replicas());
+  const auto& live_placement_uuid = cluster_replication_info.live_replicas().placement_uuid();
+  for (const auto& placement : table_replication_info.read_replicas()) {
+    if (!IsPlaceableReadReplicaPlacement(placement, live_placement_uuid)) {
+      continue;
+    }
+    // No tserver carries a uuid that names no read replica cluster, so nothing is placed for it.
+    const bool names_read_replica_cluster = std::ranges::any_of(
+        cluster_replication_info.read_replicas(), [&placement](const auto& cluster_placement) {
+          return cluster_placement.placement_uuid() == placement.placement_uuid();
+        });
+    if (names_read_replica_cluster) {
+      *num_read_replicas += placement.num_replicas();
+    }
+  }
 }
 
 Status CatalogManagerUtil::CheckIfCanDeleteSingleTablet(

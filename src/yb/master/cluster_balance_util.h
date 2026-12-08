@@ -113,6 +113,12 @@ struct CBTabletMetadata {
   // the cluster.
   std::set<TabletServerId> wrong_placement_tablet_servers;
 
+  // Tablet servers of this pass that hold a replica of this tablet the pass does not count, of
+  // another pass's member type, plus those whose descriptor is gone. With the replicas the pass
+  // counts, these are all the tablet's replicas on tservers the pass could add to, and no replica
+  // may be added on any of them.
+  std::set<TabletServerId> uncounted_replica_tablet_servers;
+
   // Set of tablet server ids with a remove of this tablet's replica still in flight. They are
   // dropped from the load state by RemoveReplica but still host the replica until the remove task
   // completes, so they must not be picked as a destination for this tablet.
@@ -258,8 +264,10 @@ struct Options {
       out << Format("$0: $1, ", param.first, param.second);
     }
     out << Format("ReplicaType: $0, ", type);
-    out << Format("LivePlacementUUID: $0, ", live_placement_uuid);
-    out << Format("Read Replica Placement UUID: $0", placement_uuid);
+    out << Format("LivePlacementUUID: $0", live_placement_uuid);
+    if (type == ReplicaType::kReadOnly) {
+      out << Format(", Read Replica Placement UUID: $0", placement_uuid);
+    }
     return out.str();
   }
 
@@ -319,7 +327,7 @@ struct Options {
   int kMaxConcurrentTierMigrationsPerTs =
       FLAGS_load_balancer_max_concurrent_tier_migrations_per_tserver;
 
-  // Either a live replica or a read.
+  // The kind of replica this pass balances.
   ReplicaType type;
 
   std::string placement_uuid;
@@ -328,16 +336,58 @@ struct Options {
   // TODO(bogdan): add state for leaders starting remote bootstraps, to limit on that end too.
 };
 
-// State for the cluster balancer that is not cleared between processing each placement (between
-// the live and read-only placements).
+using TabletToMemberTypeMap = std::unordered_map<TabletId, consensus::PeerMemberType>;
+
+// State for the cluster balancer that spans all the passes of one run (the live pass, the
+// non-voting pass and one pass per read replica cluster). The per-pass state is cleared between
+// passes (ClusterLoadBalancer::ResetGlobalState).
 class PerRunState {
  public:
   explicit PerRunState(const TabletInfoMap& tablet_map);
+
+  // Starts the next pass. The config changes recorded from now on are this pass's.
+  void StartPass() { ++pass_; }
+
+  // Records an add or a remove of a replica of the tablet, issued by the current pass.
+  void RecordAdd(const TabletId& tablet_id, const TabletServerId& ts_uuid);
+  void RecordRemove(const TabletId& tablet_id, const TabletServerId& ts_uuid);
+
+  struct TabletConfigChanges {
+    size_t pass = 0;
+    std::set<TabletServerId> adds;
+    std::set<TabletServerId> removes;
+  };
+
+  // The adds and removes an earlier pass of this run issued for the tablet, or null if none did.
+  // Raft accepts one pending config change at a time, so a later pass sends nothing more for such
+  // a tablet in this run: the leader would reject it.
+  const TabletConfigChanges* ConfigChangesFromEarlierPass(const TabletId& tablet_id) const;
+
+  // Sets the add, remove and leader move budgets of the run on the first call: the options' limits
+  // minus the tasks pending at the start of the first pass. Every pass then spends from the same
+  // budgets. A later pass's pending tasks are not subtracted again: they are the ones already
+  // counted plus those this run issued, which were spent when issued.
+  void InitBudgetsOnce(
+      const Options& options, int pending_adds, int pending_removals, int pending_leader_moves);
+
   uint32_t tablets_in_wrong_placement_ = 0;
   uint32_t blacklisted_leaders_ = 0;
   uint32_t total_table_load_difference_ = 0;
   uint64_t estimated_data_to_balance_bytes_ = 0;
   const TabletInfoMap& tablet_map_;
+
+  // Set during the live pass's analysis when it skips an observer on a live tserver. The
+  // non-voting pass runs only then, so clusters with no such observer pay nothing for it.
+  bool non_voting_pass_needed_ = false;
+
+  int remaining_adds_ = 0;
+  int remaining_removals_ = 0;
+  int remaining_leader_moves_ = 0;
+
+ private:
+  std::unordered_map<TabletId, TabletConfigChanges> config_changes_;
+  size_t pass_ = 0;
+  bool budgets_initialized_ = false;
 };
 
 // Placement-wide state and metrics. This is cleared between processing each placement (between the
@@ -475,17 +525,37 @@ class PerTableLoadState {
     return ts_desc->placement_uuid() == options_->live_placement_uuid;
   }
 
-  // Whether the tserver belongs to the placement this run balances: the live placement for a
-  // live run, the run's read replica placement otherwise.
+  // Whether the tserver belongs to the tservers this pass balances: the live tservers for the live
+  // and non-voting passes, the pass's read replica cluster otherwise.
   bool IsTsInRunPlacement(const TSDescriptorPtr& ts_desc) {
-    if (options_->type == ReplicaType::kLive) {
-      return IsTsInLivePlacement(ts_desc);
+    switch (options_->type) {
+      case ReplicaType::kLive: FALLTHROUGH_INTENDED;
+      case ReplicaType::kNonVoting:
+        return IsTsInLivePlacement(ts_desc);
+      case ReplicaType::kReadOnly:
+        return !IsTsInLivePlacement(ts_desc) &&
+               ts_desc->placement_uuid() == options_->placement_uuid;
     }
-    return !IsTsInLivePlacement(ts_desc) && ts_desc->placement_uuid() == options_->placement_uuid;
+    FATAL_INVALID_ENUM_VALUE(ReplicaType, options_->type);
   }
 
-  // Whether the replica is outside the placement this run balances (or its tserver is gone).
+  // Whether this pass balances replicas of the member type: VOTER and PRE_VOTER for the live pass,
+  // OBSERVER and PRE_OBSERVER for the others. A replica that has not opened its Raft group yet
+  // reports UNKNOWN_MEMBER_TYPE; it stays with the pass of its tserver's kind (live or read
+  // replica), so the non-voting pass does not count it.
+  bool IsMemberTypeInRun(consensus::PeerMemberType member_type) const;
+
+  // Whether the replica is outside what this pass balances: its tserver is not one of the pass's
+  // (or is gone), or its member type is not.
   bool ShouldSkipReplica(const TabletReplica& replica);
+
+  // Whether a pending add of a replica of member_type on ts_uuid is one this pass would have
+  // issued. UNKNOWN_MEMBER_TYPE (no member type known for the task) is attributed by tserver.
+  bool IsPendingAddForRun(const TabletServerId& ts_uuid, consensus::PeerMemberType member_type);
+
+  // Whether this pass must not send a config change for the tablet: an earlier pass of this run
+  // sent one, or another pass's add or remove is still pending on it.
+  bool IsConfigChangeBlocked(const TabletId& tablet_id) const;
 
   // Method called when initially analyzing tablets, to build up load and usage information.
   // Returns an OK status if the method succeeded or an error if there are transient errors in
@@ -682,6 +752,10 @@ class PerTableLoadState {
   // List of tablet ids that have been added to a new tablet server.
   std::set<TabletId> tablets_added_;
 
+  // Tablets with a pending add or remove of a replica another pass balances. This pass leaves
+  // their config alone until it completes (see IsConfigChangeBlocked).
+  std::set<TabletId> tablets_with_other_pass_tasks_;
+
   // Number of leaders per each tablet server to balance below.
   const int leader_balance_threshold_ = 0;
 
@@ -704,6 +778,8 @@ class PerTableLoadState {
   std::vector<std::vector<TabletServerId>> sorted_leader_load_;
 
   std::unordered_map<TableId, TabletToTabletServerMap> pending_add_replica_tasks_;
+  // Member type of each pending add, where known.
+  std::unordered_map<TableId, TabletToMemberTypeMap> pending_add_replica_member_types_;
   std::unordered_map<TableId, TabletToTabletServerMap> pending_remove_replica_tasks_;
   std::unordered_map<TableId, TabletToTabletServerMap> pending_stepdown_leader_tasks_;
   // Tiered storage: AlterTabletTier tasks of this table still pending, plus the ones sent this
@@ -721,6 +797,9 @@ class PerTableLoadState {
   // Pointer to the cluster global state so that it can be updated when operations like add or
   // remove are executed.
   GlobalLoadState* global_state_;
+
+  // The state shared by all the passes of this run.
+  PerRunState* per_run_state_ = nullptr;
 
   // Boolean whether tablets for this table should respect the affinitized zones.
   bool use_preferred_zones_ = true;

@@ -12,6 +12,7 @@
 //
 
 #include <algorithm>
+#include <map>
 #include <numeric>
 #include <set>
 
@@ -1013,6 +1014,147 @@ TEST_F(LoadBalancerPlacementPolicyTest, PrefixPlacementTest) {
   ASSERT_OK(yb_admin_client_->ModifyPlacementInfo("c.r.z0,c.r2.z0,c.r.z2", 3, ""));
 
   // FIN: Thank you all for watching, have a great day ahead!
+}
+
+// Four live tservers with RF 3, so a tablet can hold an observer on the tserver that has no voter.
+class LoadBalancerStrayObserverTest : public LoadBalancerPlacementPolicyTest {
+ protected:
+  size_t num_tablet_servers() override { return 4; }
+
+  // The tablet's peers and their member types in the leader's committed Raft config, and the
+  // leader. Fails while the tablet has no leader known to the master.
+  Result<std::pair<std::map<std::string, consensus::PeerMemberType>, std::string>>
+  CommittedConfigOnLeader(const TabletId& tablet_id) {
+    auto proxy = GetMasterLeaderProxy<master::MasterClientProxy>();
+    master::GetTabletLocationsRequestPB req;
+    req.add_tablet_ids(tablet_id);
+    master::GetTabletLocationsResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(kDefaultTimeout);
+    RETURN_NOT_OK(proxy.GetTabletLocations(req, &resp, &rpc));
+    SCHECK_EQ(resp.tablet_locations_size(), 1, IllegalState, resp.ShortDebugString());
+    std::string leader;
+    for (const auto& replica : resp.tablet_locations(0).replicas()) {
+      if (replica.role() == PeerRole::LEADER) {
+        leader = replica.ts_info().permanent_uuid();
+      }
+    }
+    SCHECK(!leader.empty(), IllegalState, Format("No leader for tablet $0", tablet_id));
+    const auto ts_map = VERIFY_RESULT(itest::CreateTabletServerMap(external_mini_cluster()));
+    auto it = ts_map.find(leader);
+    SCHECK(it != ts_map.end(), IllegalState, Format("Unknown tserver $0", leader));
+    consensus::ConsensusStatePB cstate;
+    RETURN_NOT_OK(itest::GetConsensusState(
+        it->second.get(), tablet_id, consensus::CONSENSUS_CONFIG_COMMITTED, kDefaultTimeout,
+        &cstate));
+    std::map<std::string, consensus::PeerMemberType> peers;
+    for (const auto& peer : cstate.config().peers()) {
+      peers[peer.permanent_uuid()] = peer.member_type();
+    }
+    return std::make_pair(std::move(peers), std::move(leader));
+  }
+};
+
+// A tablet left with 2 voters and an observer on a live tserver, as a read replica placement that
+// resolved to the live tservers could leave it, converges back to 3 voters and no observer, and
+// no leader move targets the observer on the way.
+TEST_F(LoadBalancerStrayObserverTest, RepairTwoVotersAndObserver) {
+  ASSERT_OK(yb_admin_client_->SetLoadBalancerEnabled(false));
+
+  auto proxy = GetMasterLeaderProxy<master::MasterClientProxy>();
+  master::GetTableLocationsRequestPB req;
+  table_name().SetIntoTableIdentifierPB(req.mutable_table());
+  req.set_require_tablets_running(true);
+  master::GetTableLocationsResponsePB resp;
+  rpc::RpcController rpc;
+  rpc.set_timeout(kDefaultTimeout);
+  ASSERT_OK(proxy.GetTableLocations(req, &resp, &rpc));
+  ASSERT_FALSE(resp.has_error()) << resp.error().ShortDebugString();
+  ASSERT_GT(resp.tablet_locations_size(), 0);
+  const auto tablet_id = resp.tablet_locations(0).tablet_id();
+
+  std::map<std::string, consensus::PeerMemberType> peers;
+  std::string leader;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto config = CommittedConfigOnLeader(tablet_id);
+    if (!config.ok()) {
+      LOG(INFO) << config.status();
+      return false;
+    }
+    std::tie(peers, leader) = std::move(*config);
+    return peers.size() == 3;
+  }, kDefaultTimeout, "Tablet has 3 peers and a leader"));
+  std::string voter_to_remove;
+  for (const auto& [uuid, _] : peers) {
+    if (uuid != leader) {
+      voter_to_remove = uuid;
+      break;
+    }
+  }
+  std::string observer_ts;
+  for (size_t i = 0; i < num_tablet_servers(); ++i) {
+    const auto uuid = external_mini_cluster()->tablet_server(i)->uuid();
+    if (!peers.contains(uuid)) {
+      observer_ts = uuid;
+    }
+  }
+  ASSERT_FALSE(voter_to_remove.empty());
+  ASSERT_FALSE(observer_ts.empty());
+  LOG(INFO) << "Tablet " << tablet_id << ": removing voter " << voter_to_remove
+            << ", adding an observer on " << observer_ts;
+
+  ASSERT_OK(yb_admin_client_->ChangeConfig(
+      tablet_id, "REMOVE_SERVER", voter_to_remove, std::nullopt));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto config = CommittedConfigOnLeader(tablet_id);
+    return config.ok() && config->first.size() == 2;
+  }, kDefaultTimeout, "Voter removed"));
+  ASSERT_OK(yb_admin_client_->ChangeConfig(tablet_id, "ADD_SERVER", observer_ts, "PRE_OBSERVER"));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto config = CommittedConfigOnLeader(tablet_id);
+    if (!config.ok()) {
+      return false;
+    }
+    std::tie(peers, leader) = std::move(*config);
+    return peers.size() == 3 && peers[observer_ts] == consensus::PeerMemberType::OBSERVER;
+  }, kDefaultTimeout * 2, "Observer added"));
+
+  // Any leader move the cluster balancer makes for the tablet is logged on the master leader.
+  std::vector<std::string> leader_moves_to_observer;
+  for (size_t i = 0; i < num_tablet_servers(); ++i) {
+    const auto uuid = external_mini_cluster()->tablet_server(i)->uuid();
+    if (uuid != observer_ts) {
+      leader_moves_to_observer.push_back(
+          Format("Moving leader of tablet $0 from $1 to $2.", tablet_id, uuid, observer_ts));
+    }
+  }
+  std::vector<ExternalDaemon*> masters;
+  for (size_t i = 0; i < external_mini_cluster()->num_masters(); ++i) {
+    masters.push_back(external_mini_cluster()->master(i));
+  }
+  LogWaiter leader_move_to_observer(masters, leader_moves_to_observer);
+
+  ASSERT_OK(yb_admin_client_->SetLoadBalancerEnabled(true));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto config = CommittedConfigOnLeader(tablet_id);
+    if (!config.ok()) {
+      return false;
+    }
+    std::tie(peers, leader) = std::move(*config);
+    LOG(INFO) << "Tablet " << tablet_id << " committed config: " << AsString(peers);
+    return peers.size() == 3 && std::ranges::all_of(peers, [](const auto& peer) {
+      return peer.second == consensus::PeerMemberType::VOTER;
+    });
+  }, kDefaultTimeout * 4, "Tablet has 3 voters and no observer"));
+  WaitForLoadBalancerToBeIdle();
+
+  auto config = ASSERT_RESULT(CommittedConfigOnLeader(tablet_id));
+  ASSERT_EQ(config.first.size(), 3) << AsString(config.first);
+  for (const auto& [uuid, member_type] : config.first) {
+    ASSERT_EQ(member_type, consensus::PeerMemberType::VOTER) << uuid;
+  }
+  ASSERT_FALSE(leader_move_to_observer.IsEventOccurred())
+      << leader_move_to_observer.matched_log_line();
 }
 
 class LoadBalancerReadReplicaPlacementPolicyTest : public LoadBalancerPlacementPolicyTest {

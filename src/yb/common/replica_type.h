@@ -18,7 +18,10 @@
 
 namespace yb {
 
-// Enum for replica type, either live (synchronous) or read only (timeline consistent).
-YB_DEFINE_ENUM(ReplicaType, (kLive)(kReadOnly));
+// The kind of replica a cluster balancer pass manages, which is also the placement it is balanced
+// against: kLive for the voters on the live tservers, kReadOnly for the observers on the tservers
+// of a read replica cluster (timeline consistent), and kNonVoting for observers on the live
+// tservers.
+YB_DEFINE_ENUM(ReplicaType, (kLive)(kReadOnly)(kNonVoting));
 
 }  // namespace yb
