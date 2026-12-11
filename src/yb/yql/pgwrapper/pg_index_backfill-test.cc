@@ -313,7 +313,21 @@ class PgIndexBackfillTest : public LibPqTestBase, public ::testing::WithParamInt
         "Wait for IndexScan");
   }
 
+  Result<bool> IsBackfilling(const TableId& table_id) {
+    master::GetTableSchemaRequestPB req;
+    req.mutable_table()->set_table_id(table_id);
+    master::GetTableSchemaResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s * kTimeMultiplier);
+    RETURN_NOT_OK(
+        cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>().GetTableSchema(req, &resp, &rpc));
+    SCHECK(!resp.has_error(), IllegalState, resp.error().status().message());
+    return resp.is_backfilling();
+  }
+
   bool HasClientTimedOut(const Status& s);
+  void TestCompletionWriteFailure(
+      const std::string& fail_once_flag, const std::string& stage, const std::string& error);
   void TestSimpleBackfill(const std::string& table_create_suffix = "");
   void TestLargeBackfill(const int num_rows);
   void TestRetainDeleteMarkers(const std::string& db_name);
@@ -5052,6 +5066,57 @@ TEST_P(PgIndexBackfillCancellationWithoutFixTest, BackfillContinuesAfterBackendK
   thread_holder_.JoinAll();
   EXPECT_FALSE(create_index_completed_ok_.load())
       << "CREATE INDEX completed before pg_terminate_backend interrupted it";
+}
+
+// Fails one completion write and checks the error reaches the requester, the latch clears, and
+// the index can be rebuilt under the same name after the usual DROP INDEX.
+void PgIndexBackfillTest::TestCompletionWriteFailure(
+    const std::string& fail_once_flag, const std::string& stage, const std::string& error) {
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (generate_series(1, 100))", kTableName));
+
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  const auto table_id =
+      ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabaseName, kTableName));
+
+  ASSERT_OK(cluster_->SetFlagOnMasters(fail_once_flag, "true"));
+
+  const auto status = conn_->ExecuteFormat("CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), stage);
+  ASSERT_STR_CONTAINS(status.ToString(), error);
+
+  // The latch clears after the client sees the error.
+  ASSERT_OK(WaitFor(
+      [this, &table_id]() -> Result<bool> { return !VERIFY_RESULT(IsBackfilling(table_id)); },
+      60s * kTimeMultiplier, "the backfill latch to be released"));
+
+  // Like any failed online build, this leaves an invalid index, and dropping it is the recovery.
+  ASSERT_EQ(
+      ASSERT_RESULT(GetIndexStateFlags(kIndexName)),
+      (IndexStateFlags{IndexStateFlag::kIndIsLive, IndexStateFlag::kIndIsReady}));
+  ASSERT_OK(conn_->ExecuteFormat("DROP INDEX $0", kIndexName));
+  ASSERT_OK(conn_->ExecuteFormat("CREATE INDEX $0 ON $1 (i)", kIndexName, kTableName));
+}
+
+TEST_P(PgIndexBackfillTest, ReportsTransientSysCatalogWriteFailure) {
+  TestCompletionWriteFailure(
+      "TEST_fail_backfill_job_deletion_once", "Failed to complete backfill",
+      "TEST: could not clear backfilling timestamp");
+}
+
+// The rollback clears the tablet checkpoints again, so the failed attempt must release their locks.
+TEST_P(PgIndexBackfillTest, ReportsTransientTabletCheckpointWriteFailure) {
+  TestCompletionWriteFailure(
+      "TEST_fail_backfill_tablet_checkpoint_clear_once", "Failed to complete backfill",
+      "TEST: could not clear tablet backfill checkpoints");
+}
+
+TEST_P(PgIndexBackfillTest, ReportsTransientMarkSuccessFailure) {
+  TestCompletionWriteFailure(
+      "TEST_fail_backfill_mark_success_once",
+      "Failed to mark indexes as successfully backfilled",
+      "TEST: could not mark indexes as backfilled");
 }
 
 namespace {
