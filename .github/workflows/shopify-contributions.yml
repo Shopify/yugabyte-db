@@ -19,7 +19,8 @@ jobs:
   shopify-contributions:
     name: Contribution tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # The suite builds real repositories; on macOS runners it takes about 9.5 minutes.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
