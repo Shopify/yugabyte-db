@@ -292,6 +292,13 @@ ADD_YB_TEST(xcluster/xcluster_outbound_replication_group-test)
 ADD_YB_TEST(xcluster/xcluster_safe_time_service-test)
 YB_TEST_TARGET_LINK_LIBRARIES(xcluster/xcluster_outbound_replication_group-test yb_client_mock)
 
+# Microbenchmarks
+set(SNAPSHOT_BENCHMARK_DEPS master ${MASTER_PROTO_LIBS})
+if(YB_LTO_ENABLED)
+  list(APPEND SNAPSHOT_BENCHMARK_DEPS yb_pgbackend)
+endif()
+ADD_YB_BENCHMARK(snapshot-benchmark DEPS ${SNAPSHOT_BENCHMARK_DEPS})
+
 # Actual master executable. In LTO mode, can also act as the tablet server if executed through a
 # symlink named as the tablet server executable.
 add_executable("${YB_MASTER_DYNAMIC_EXE_NAME}" master_main.cc)
